@@ -19,7 +19,7 @@ sleep 1
 # shellcheck disable=SC2016 # PHP code, $t must not be expanded by the shell
 php -r 'require "src/bootstrap.php"; AISSeaStats\Db::waitReady(30); AISSeaStats\Migrator::run();
   foreach (["setting", "vessel", "stats_hourly", "stats_daily", "vessel_hourly", "vessel_daily", "msgtype_daily",
-    "position", "passage", "range_polar", "ingest_log", "zone", "vessel_photo", "photo_lookup", "debug_msg"] as $t) {
+    "position", "passage", "range_polar", "ingest_log", "zone", "vessel_photo", "photo_lookup", "debug_msg", "login_attempt"] as $t) {
       AISSeaStats\Db::pdo()->exec("DELETE FROM $t");
   }'
 
@@ -29,11 +29,19 @@ fail() { echo "FAIL  $*"; exit 1; }
 token=$(curl -s -c "$JAR" -b "$JAR" "$BASE/setup.php" | csrf)
 [ -n "$token" ] || fail "setup form has no CSRF token"
 
+# 1.1.6: the wizard asks for the one-time setup code shown to whoever runs the server.
+code=$(php bin/setup-code.php --quiet)
+echo "$code" | grep -Eq '^[A-Z2-9]{4}-[A-Z2-9]{4}$' || fail "no setup code: $code"
+curl -s -c "$JAR" -b "$JAR" --data-urlencode "csrf=$token" --data-urlencode "setup_code=WRNG-CODE" \
+  --data-urlencode "station_name=CI" --data-urlencode "station_lat=51.9225" --data-urlencode "station_lon=4.4792" \
+  --data-urlencode "timezone=Europe/Amsterdam" --data-urlencode "lang=en" \
+  --data-urlencode "password=ci7" --data-urlencode "password2=ci7" "$BASE/setup.php" | grep -q "Wrong setup code" || fail "wrong setup code accepted"
+
 out=$(curl -s -c "$JAR" -b "$JAR" \
-  --data-urlencode "csrf=$token" --data-urlencode "station_name=CI" \
+  --data-urlencode "csrf=$token" --data-urlencode "setup_code=$(echo "$code" | tr '[:upper:]' '[:lower:]' | tr -d '-')" --data-urlencode "station_name=CI" \
   --data-urlencode "station_lat=51.9225" --data-urlencode "station_lon=4.4792" \
   --data-urlencode "timezone=Europe/Amsterdam" --data-urlencode "lang=en" \
-  --data-urlencode "password=ci-password-123" --data-urlencode "password2=ci-password-123" \
+  --data-urlencode "password=ci7" --data-urlencode "password2=ci7" \
   "$BASE/setup.php")
 echo "$out" | grep -q "Setup complete" || fail "setup wizard did not complete"
 ingest=$(echo "$out" | grep -o '<pre class="cmd">[^<]*' | head -1 | sed 's/<pre class="cmd">//')
@@ -42,8 +50,16 @@ ingest=$(echo "$out" | grep -o '<pre class="cmd">[^<]*' | head -1 | sed 's/<pre 
 rm -f "$JAR"
 token=$(curl -s -c "$JAR" -b "$JAR" "$BASE/admin.php" | csrf)
 curl -s -o /dev/null -c "$JAR" -b "$JAR" --data-urlencode "csrf=$token" -d action=login \
-  --data-urlencode "password=ci-password-123" "$BASE/admin.php"
+  --data-urlencode "password=ci7" "$BASE/admin.php"
 curl -s -c "$JAR" -b "$JAR" "$BASE/admin.php" | grep -q 'value="logout"' || fail "admin login failed"
+
+# 1.1.5: the admin password has no minimum length (setup above used 3 characters), but cannot be empty.
+token=$(curl -s -c "$JAR" -b "$JAR" "$BASE/admin.php" | csrf)
+curl -s -c "$JAR" -b "$JAR" --data-urlencode "csrf=$token" -d action=password --data-urlencode "current=ci7" \
+  --data-urlencode "new=" --data-urlencode "new2=" "$BASE/admin.php" | grep -q 'Choose an admin password' || fail "empty admin password accepted"
+token=$(curl -s -c "$JAR" -b "$JAR" "$BASE/admin.php" | csrf)
+curl -s -c "$JAR" -b "$JAR" --data-urlencode "csrf=$token" -d action=password --data-urlencode "current=ci7" \
+  --data-urlencode "new=z" --data-urlencode "new2=z" "$BASE/admin.php" | grep -q 'Password changed' || fail "short admin password refused"
 
 res=$(printf '{"msgs":[{"mmsi":244030470,"type":1,"lat":51.95,"lon":4.2,"speed":7}]}' | gzip -c |
   curl -s -u "aisseastats:${ingest}" -H "Content-Encoding: gzip" --data-binary @- "$BASE/ingest.php")
@@ -109,6 +125,61 @@ curl -s -o /dev/null -c "$JAR" -b "$JAR" --data-urlencode "csrf=$token" -d actio
 printf '{"msgs":[{"mmsi":227000101,"type":5,"shipname":"ALPHA","destination":"FRSML"}]}' |
   curl -s -o /dev/null -u "aisseastats:${ingest}" --data-binary @- "$BASE/ingest.php"
 curl -s -c "$JAR" -b "$JAR" "$BASE/admin.php?debug_export=1" | grep -q '"shipname":"ALPHA"' || fail "debug capture missing message"
-curl -s -c "$JAR" -b "$JAR" "$BASE/admin.php" | grep -q 'Capture running until' || fail "debug capture not shown as running"
+admin=$(curl -s -c "$JAR" -b "$JAR" "$BASE/admin.php")
+echo "$admin" | grep -q 'Capture running until' || fail "debug capture not shown as running"
+log=$(echo "$admin" | grep -o 'debug_log=capture_[0-9_]*\.jsonl' | head -1 | cut -d= -f2)
+[ -n "$log" ] || fail "debug capture file not listed"
+curl -s -c "$JAR" -b "$JAR" "$BASE/admin.php?debug_log=$log" | grep -q '"shipname":"ALPHA"' || fail "debug capture file missing message"
+code=$(curl -s -o /dev/null -w '%{http_code}' -c "$JAR" -b "$JAR" "$BASE/admin.php?debug_log=..%2F..%2Fsrc%2Fbootstrap.php")
+[ "$code" = "404" ] || fail "debug log download accepts a path ($code)"
+
+# 1.1.0 statistics: distance bands, propagation, furthest vessels, regulars, busiest hours, reception.
+for q in "counts&period=hour&days=2:bands" "counts&period=day&days=30:events" "counts&period=month&days=365&months=12:bands" \
+         "polar&days=30:furthest" "regulars&days=30:rows" "heatmap&days=30:cells" "uptime&days=30:strip"; do
+  url=${q%%:*}; key=${q##*:}
+  curl -s "$BASE/api.php?q=$url" | grep -q "\"$key\":" || fail "api $url has no $key"
+done
+curl -s "$BASE/" | grep -q 'id="regulars-table"' || fail "regulars card missing"
+
+# 1.1.1: range records carry their vessel and time; a bar's vessel list carries each vessel's distance band.
+curl -s "$BASE/api.php?q=polar&days=30" | grep -q '"all_rec":\[.*"mmsi":244030470.*"ts":[0-9]' || fail "range record without vessel or time"
+curl -s "$BASE/api.php?q=list&by=day&value=${day}" | grep -q '"band":[0-3].*"bands":\[' || fail "day list without distance bands"
+curl -s "$BASE/api.php?q=list&by=flag&value=FR&days=30" | grep -q '"bands":' && fail "flag list has distance bands"
+
+# 1.1.2: Top vessels and Regulars by page; a bar's vessel list sorted by distance and limited to one band.
+curl -s "$BASE/api.php?q=top&by=passages&days=30&limit=20&page=0" | grep -q '"total":[0-9].*"page":0,"limit":20' || fail "top without paging"
+curl -s "$BASE/api.php?q=regulars&days=30&limit=50" | grep -q '"limit":50' || fail "regulars without paging"
+curl -s "$BASE/api.php?q=list&by=day&value=${day}&sort=dist&band=0" | grep -q '"sort":"dist","band":0' || fail "day list without sort or band"
+curl -s "$BASE/api.php?q=list&by=day&value=${day}&band=2" | grep -q '"mmsi":244030470' && fail "band filter lets other bands through"
+
+# 1.1.3: traffic density, filled by the worker hour after hour.
+php -r 'require "src/bootstrap.php"; (new AISSeaStats\Worker())->rollupTraffic(time() + 7200);'
+curl -s "$BASE/api.php?q=density&days=30" | grep -q '"cells":\[\[[0-9.-]*,[0-9.-]*,[1-9]' || fail "density map without cells"
+curl -s "$BASE/api.php?q=density&days=30" | grep -q '"computed_until":[0-9]' || fail "density without progress"
+curl -s "$BASE/" | grep -q 'id="density-map"' || fail "density card missing"
+
+# 1.1.6 security fixes.
+php bin/setup-code.php | grep -q "already completed" || fail "setup code still offered after setup"
+logs=$(php -r 'require "src/bootstrap.php"; echo AISSeaStats\Db::value("SELECT COUNT(*) FROM ingest_log");')
+code=$(curl -s -o /dev/null -w '%{http_code}' -u "aisseastats:wrong" -H 'Content-Type: application/json' -d '{"msgs":[]}' "$BASE/ingest.php")
+[ "$code" = "401" ] || fail "wrong ingest token returned $code"
+[ "$(php -r 'require "src/bootstrap.php"; echo AISSeaStats\Db::value("SELECT COUNT(*) FROM ingest_log");')" = "$logs" ] || fail "refused ingest post logged as a batch"
+curl -s "$BASE/api.php?q=summary" | grep -q '"last_batch"' && fail "summary still shows the last batch"
+curl -s "$BASE/api.php?q=photo&mmsi=987654321" | grep -q '"photo":null' || fail "photo for an unknown vessel"
+[ "$(php -r 'require "src/bootstrap.php"; echo AISSeaStats\Db::value("SELECT COUNT(*) FROM photo_lookup WHERE k LIKE ?", ["%987654321%"]);')" = "0" ] || fail "photo looked up for an unknown vessel"
+# Ten wrong passwords lock the login, even for the right one; reset-admin lifts it.
+rm -f "$JAR"
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  token=$(curl -s -c "$JAR" -b "$JAR" "$BASE/admin.php" | csrf)
+  curl -s -o /dev/null -c "$JAR" -b "$JAR" --data-urlencode "csrf=$token" -d action=login --data-urlencode "password=bad" "$BASE/admin.php"
+done
+token=$(curl -s -c "$JAR" -b "$JAR" "$BASE/admin.php" | csrf)
+curl -s -c "$JAR" -b "$JAR" --data-urlencode "csrf=$token" -d action=login --data-urlencode "password=z" "$BASE/admin.php" | grep -q "Too many failed attempts" || fail "login not locked after 10 failures"
+newpass=$(php bin/reset-admin.php | sed -n 's/^New admin password: //p')
+token=$(curl -s -c "$JAR" -b "$JAR" "$BASE/admin.php" | csrf)
+curl -s -o /dev/null -c "$JAR" -b "$JAR" --data-urlencode "csrf=$token" -d action=login --data-urlencode "password=$newpass" "$BASE/admin.php"
+curl -s -c "$JAR" -b "$JAR" "$BASE/admin.php" | grep -q 'value="logout"' || fail "reset-admin did not lift the lockout"
+# The public page gives anonymous visitors no session cookie.
+curl -s -D - -o /dev/null "$BASE/" | grep -qi '^set-cookie: aisseastats' && fail "anonymous visitor got a session"
 
 echo "smoke test passed"

@@ -8,6 +8,26 @@
     });
   });
 
+  // Dialogs of the admin page (1.2.1: transmitters by kind).
+  Array.prototype.forEach.call(document.querySelectorAll('[data-open]'), function (b) {
+    b.addEventListener('click', function () {
+      var d = document.getElementById(b.getAttribute('data-open'));
+      if (d && !d.open) { d.showModal(); }
+    });
+  });
+  Array.prototype.forEach.call(document.querySelectorAll('[data-close]'), function (b) {
+    b.addEventListener('click', function () { document.getElementById(b.getAttribute('data-close')).close(); });
+  });
+  Array.prototype.forEach.call(document.querySelectorAll('dialog'), function (d) {
+    d.addEventListener('click', function (e) { if (e.target === d) { d.close(); } }); // click on the backdrop
+  });
+
+  // Leaflet tooltips take HTML: zone names are escaped (1.1.6).
+  function escHtml(v) {
+    return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
   var el = document.getElementById('zone-map');
   if (!el || typeof L === 'undefined') { return; }
   var lat = parseFloat(el.getAttribute('data-lat'));
@@ -28,7 +48,7 @@
     var center = L.latLng(Number(z.lat), Number(z.lon));
     var radius = Number(z.radius_nm) * 1852;
     L.circle(center, { radius: radius, color: accent, weight: 2, fillOpacity: 0.12 })
-      .bindTooltip(z.name, { permanent: true, direction: 'center' }).addTo(map);
+      .bindTooltip(escHtml(z.name), { permanent: true, direction: 'center' }).addTo(map);
     extend(center.toBounds(radius * 2));
   });
   if (bounds) { map.fitBounds(bounds, { padding: [30, 30], maxZoom: 12 }); }

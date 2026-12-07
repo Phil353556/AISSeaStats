@@ -19,6 +19,8 @@ final class Ingest
     private const MAX_PLAUSIBLE_AIR_KN = 350.0;
     /** Beyond this distance a position only counts for range records when confirmed by a previous one. */
     public const RANGE_CONFIRM_NM = 50.0;
+    /** A batch is tried at most this many times when the database asks to restart the transaction. */
+    private const MAX_ATTEMPTS = 4;
     private const RANGE_CONFIRM_S = 1800;
 
     private int $now;
@@ -46,6 +48,10 @@ final class Ingest
     private array $positions = [];
     /** @var array<string, array{dist:float, mmsi:int}> */
     private array $polar = [];
+    /** @var array<string, array{n: int, sum: float, min: float, max: float}> "day|bin|octant" => signal level by distance (1.2.0) */
+    private array $sigBand = [];
+    /** @var array<int, array{0: int, 1: int, 2: string, 3: string}> [ts, mmsi, old, new] declared destination changes (1.2.0) */
+    private array $destChanges = [];
     /** @var array<string, string> cache of local day per hour */
     private array $dayCache = [];
     /** @var array<int, int>|null MMSIs whose raw messages are captured (debug), null when off */
@@ -140,30 +146,74 @@ final class Ingest
             if ($this->debugMmsi !== null && ($this->debugAll || isset($this->debugMmsi[$mmsi]))) {
                 $type = isset($m['type']) && is_numeric($m['type']) ? max(0, min(255, (int) $m['type'])) : 0;
                 $this->debugRows[] = [(int) $m['_ts'], $mmsi, $type, Debug::encode($m)];
+                Debug::mirror($m, $mmsi, $type);
             }
         }
         if ($byMmsi === []) {
             return $this->stats;
         }
 
+        foreach ($byMmsi as $mmsi => &$list) {
+            usort($list, static fn ($a, $b) => $a['_ts'] <=> $b['_ts']);
+        }
+        unset($list);
+
+        // The batch is written in one transaction. A write conflict with the worker (MariaDB 11.8+ snapshot
+        // isolation, error 1020), a deadlock or a lock timeout is retried from scratch: the batch is not lost.
         $pdo = Db::pdo();
-        $pdo->beginTransaction();
-        try {
-            $this->loadVessels(array_keys($byMmsi));
-            foreach ($byMmsi as $mmsi => $list) {
-                usort($list, static fn ($a, $b) => $a['_ts'] <=> $b['_ts']);
-                foreach ($list as $m) {
-                    $this->handle($mmsi, $m);
+        $debugRows = $this->debugRows;
+        $stats = $this->stats;
+        for ($attempt = 1; ; $attempt++) {
+            $pdo->beginTransaction();
+            try {
+                $this->loadVessels(array_keys($byMmsi));
+                foreach ($byMmsi as $mmsi => $list) {
+                    foreach ($list as $m) {
+                        $this->handle($mmsi, $m);
+                    }
                 }
+                $this->flush();
+                $pdo->commit();
+                break;
+            } catch (\Throwable $e) {
+                if ($pdo->inTransaction()) {
+                    $pdo->rollBack();
+                }
+                if ($attempt >= self::MAX_ATTEMPTS || !self::retryable($e)) {
+                    throw $e;
+                }
+                $this->resetBatch();
+                $this->debugRows = $debugRows;
+                $this->stats = $stats;
+                $this->stats['retries'] = $attempt;
+                usleep(random_int(50, 150) * 1000 * $attempt);
             }
-            $this->flush();
-            $pdo->commit();
-        } catch (\Throwable $e) {
-            $pdo->rollBack();
-            throw $e;
         }
         $this->stats['vessels'] = count($byMmsi);
         return $this->stats;
+    }
+
+    /** Errors after which the whole transaction can simply be run again. */
+    public static function retryable(\Throwable $e): bool
+    {
+        // 1020: record changed since last read (snapshot isolation); 1213: deadlock; 1205: lock wait timeout.
+        return $e instanceof \PDOException && in_array((int) ($e->errorInfo[1] ?? 0), [1020, 1205, 1213], true);
+    }
+
+    /** Forget what an aborted attempt computed; the next attempt reloads it from the database. */
+    private function resetBatch(): void
+    {
+        $this->vessels = [];
+        $this->dirty = [];
+        $this->passages = [];
+        $this->hourly = [];
+        $this->vHourly = [];
+        $this->vDaily = [];
+        $this->mType = [];
+        $this->positions = [];
+        $this->polar = [];
+        $this->sigBand = [];
+        $this->destChanges = [];
     }
 
     /** @param array<string, mixed> $m */
@@ -191,9 +241,12 @@ final class Ingest
     /** @param array<int, int> $mmsis */
     private function loadVessels(array $mmsis): void
     {
+        // Rows are locked until commit (FOR UPDATE), in MMSI order: two batches arriving at the same time
+        // (two receivers) update a vessel one after the other instead of overwriting each other.
+        sort($mmsis);
         foreach (array_chunk($mmsis, 500) as $chunk) {
             $in = implode(',', array_fill(0, count($chunk), '?'));
-            foreach (Db::all("SELECT * FROM vessel WHERE mmsi IN ($in)", $chunk) as $row) {
+            foreach (Db::all("SELECT * FROM vessel WHERE mmsi IN ($in) FOR UPDATE", $chunk) as $row) {
                 $this->vessels[(int) $row['mmsi']] = $row;
             }
         }
@@ -203,9 +256,10 @@ final class Ingest
                 $pids[] = (int) $v['cur_passage_id'];
             }
         }
+        sort($pids);
         foreach (array_chunk($pids, 500) as $chunk) {
             $in = implode(',', array_fill(0, count($chunk), '?'));
-            foreach (Db::all("SELECT * FROM passage WHERE id IN ($in)", $chunk) as $row) {
+            foreach (Db::all("SELECT * FROM passage WHERE id IN ($in) FOR UPDATE", $chunk) as $row) {
                 $this->passages[(int) $row['id']] = $row;
             }
         }
@@ -226,7 +280,7 @@ final class Ingest
                 'msgs' => 0, 'passages' => 0, 'max_dist_nm' => null, 'max_speed_kn' => null,
                 'last_lat' => null, 'last_lon' => null, 'last_pos_ts' => null, 'last_sog' => null,
                 'last_cog' => null, 'last_signal' => null, 'cur_passage_id' => null, 'static_updated' => 0,
-                '_new' => true,
+                'pusher' => 0, 'aid_type' => null, '_new' => true,
             ];
         }
         $v = &$this->vessels[$mmsi];
@@ -293,7 +347,7 @@ final class Ingest
         unset($h);
         $this->mType[$day][$type] = ($this->mType[$day][$type] ?? 0) + 1;
         if (!$infra) {
-            $this->vHourly[$hour][$mmsi] = true;
+            $this->vHourly[$hour][$mmsi] ??= null; // value: furthest distance this hour, set by handlePosition()
             $vd = &$this->vDaily[$day][$mmsi];
             $vd ??= ['msgs' => 0, 'dist' => null];
             $vd['msgs']++;
@@ -304,6 +358,12 @@ final class Ingest
             $this->handlePosition($mmsi, $v, $m, $ts, $type, $hour, $day, $pid, $infra);
         }
         $this->handleStatic($v, $m, $type, $ts);
+        // 1.2.1: a vessel seen pushing ahead or towing (navigational status 11 or 12) keeps that mark: alone, it
+        // declares its own length; with barges, often the length of the whole convoy.
+        if (in_array($type, [1, 2, 3], true) && isset($m['status']) && is_numeric($m['status'])
+            && in_array((int) $m['status'], [11, 12], true)) {
+            $v['pusher'] = 1;
+        }
         unset($v);
     }
 
@@ -391,10 +451,24 @@ final class Ingest
             $vd = &$this->vDaily[$day][$mmsi];
             $vd['dist'] = $vd['dist'] === null ? $dist : max($vd['dist'], $dist);
             unset($vd);
+            $vh = $this->vHourly[$hour][$mmsi] ?? null;
+            $this->vHourly[$hour][$mmsi] = $vh === null ? $dist : max($vh, $dist);
             $sector = (int) floor($brg / 10) % 36;
             $key = $day . '|' . $sector;
             if (!isset($this->polar[$key]) || $dist > $this->polar[$key]['dist']) {
-                $this->polar[$key] = ['dist' => $dist, 'mmsi' => $mmsi];
+                $this->polar[$key] = ['dist' => $dist, 'mmsi' => $mmsi, 'ts' => $ts];
+            }
+            // Signal level by distance (1.2.0): bins of 2 NM, eight directions of 45°.
+            $sig = isset($m['signalpower']) && is_numeric($m['signalpower']) ? (float) $m['signalpower'] : null;
+            if ($sig !== null && $sig > -200 && $sig < 100) {
+                $bk = $day . '|' . min(150, (int) floor($dist / 2)) . '|' . ((int) floor(fmod($brg + 22.5, 360.0) / 45) % 8); // 0 = N (337.5° to 22.5°), 1 = NE…
+                $sb = &$this->sigBand[$bk];
+                $sb ??= ['n' => 0, 'sum' => 0.0, 'min' => $sig, 'max' => $sig];
+                $sb['n']++;
+                $sb['sum'] += $sig;
+                $sb['min'] = min($sb['min'], $sig);
+                $sb['max'] = max($sb['max'], $sig);
+                unset($sb);
             }
         }
 
@@ -438,6 +512,10 @@ final class Ingest
         if ($type === 5 || $type === 19 || $type === 21 || ($isB24 && $part === 0)) {
             $set('name', $name);
         }
+        // Kind of aid to navigation (1.2.1): light, cardinal mark, virtual aid…
+        if ($type === 21 && isset($m['aid_type']) && is_numeric($m['aid_type']) && (int) $m['aid_type'] >= 0 && (int) $m['aid_type'] <= 31) {
+            $set('aid_type', (int) $m['aid_type']);
+        }
         if ($type === 5 || ($isB24 && $part === 1)) {
             $set('callsign', self::cleanText($m['callsign'] ?? null, 16));
         }
@@ -446,7 +524,14 @@ final class Ingest
             if (self::validImo($imo)) {
                 $set('imo', $imo);
             }
-            $set('destination', self::cleanText($m['destination'] ?? null, 32));
+            $dest = self::cleanText($m['destination'] ?? null, 32);
+            // History of destinations (1.2.0): a real change only, not "FR SML" -> "FRSML".
+            $norm = static fn (?string $d): string => strtoupper((string) preg_replace('/[^A-Za-z0-9]/', '', (string) $d));
+            if ($dest !== null && $v['destination'] !== null && $norm($dest) !== '' && $norm((string) $v['destination']) !== ''
+                && $norm($dest) !== $norm((string) $v['destination'])) {
+                $this->destChanges[] = [$ts, (int) $v['mmsi'], (string) $v['destination'], $dest];
+            }
+            $set('destination', $dest);
             if (isset($m['eta']) && is_string($m['eta']) && !str_starts_with($m['eta'], '00-00')) {
                 $set('eta', substr($m['eta'], 0, 16));
             }
@@ -489,6 +574,10 @@ final class Ingest
             if (empty($v['shiptype']) && isset($m['shiptype']) && is_numeric($m['shiptype'])) {
                 $set('shiptype', self::eriToAis((int) $m['shiptype']));
             }
+            // Push-tows and pushers (1.2.1): the declared length is often the convoy's.
+            if (isset($m['shiptype']) && is_numeric($m['shiptype']) && self::eriIsPusher((int) $m['shiptype'])) {
+                $set('pusher', 1);
+            }
         }
         if ($changed) {
             $v['static_updated'] = $ts;
@@ -498,6 +587,12 @@ final class Ingest
     /**
      * ERI inland ship type (CCNR / UNECE, 4 digits) to the closest AIS ship type, grouped as AIS-catcher does.
      */
+    /** ERI codes of push-tows (convoys) and of tugs and push boats. */
+    public static function eriIsPusher(int $eri): bool
+    {
+        return ($eri >= 8210 && $eri <= 8390) || in_array($eri, [8400, 8410, 8420, 8430], true);
+    }
+
     public static function eriToAis(int $eri): ?int
     {
         return match (true) {
@@ -551,12 +646,13 @@ final class Ingest
                 $v['first_seen'], $v['last_seen'], $v['msgs'], $v['passages'], $v['max_dist_nm'],
                 $v['max_speed_kn'], $v['last_lat'], $v['last_lon'], $v['last_pos_ts'], $v['last_sog'],
                 $v['last_cog'], $v['last_signal'], $v['cur_passage_id'], $v['static_updated'],
+                (int) ($v['pusher'] ?? 0), $v['aid_type'] ?? null,
             ];
         }
         $cols = ['mmsi', 'name', 'callsign', 'imo', 'eni', 'shiptype', 'vclass', 'length_m', 'beam_m', 'draught_m',
             'country', 'destination', 'eta', 'first_seen', 'last_seen', 'msgs', 'passages', 'max_dist_nm',
             'max_speed_kn', 'last_lat', 'last_lon', 'last_pos_ts', 'last_sog', 'last_cog', 'last_signal',
-            'cur_passage_id', 'static_updated'];
+            'cur_passage_id', 'static_updated', 'pusher', 'aid_type'];
         $upd = implode(', ', array_map(static fn ($c) => "$c = VALUES($c)", array_slice($cols, 1)));
         self::bulk('INSERT INTO vessel (' . implode(',', $cols) . ') VALUES %s ON DUPLICATE KEY UPDATE ' . $upd, $vrows);
 
@@ -588,11 +684,12 @@ final class Ingest
 
         $rows = [];
         foreach ($this->vHourly as $hour => $set) {
-            foreach (array_keys($set) as $mmsi) {
-                $rows[] = [$hour, $mmsi];
+            foreach ($set as $mmsi => $dist) {
+                $rows[] = [$hour, $mmsi, $dist];
             }
         }
-        self::bulk('INSERT IGNORE INTO vessel_hourly (hour_ts, mmsi) VALUES %s', $rows);
+        self::bulk('INSERT INTO vessel_hourly (hour_ts, mmsi, max_dist_nm) VALUES %s
+            ON DUPLICATE KEY UPDATE max_dist_nm = GREATEST(COALESCE(max_dist_nm, VALUES(max_dist_nm)), COALESCE(VALUES(max_dist_nm), max_dist_nm))', $rows);
 
         $rows = [];
         foreach ($this->vDaily as $day => $set) {
@@ -619,14 +716,29 @@ final class Ingest
         $rows = [];
         foreach ($this->polar as $key => $p) {
             [$day, $sector] = explode('|', $key);
-            $rows[] = [$day, (int) $sector, $p['dist'], $p['mmsi']];
+            $rows[] = [$day, (int) $sector, $p['dist'], $p['mmsi'], $p['ts']];
         }
+        // mmsi and ts are compared with the stored record before max_dist_nm is raised (assignments run in order).
         self::bulk(
-            'INSERT INTO range_polar (day, sector, max_dist_nm, mmsi) VALUES %s ON DUPLICATE KEY UPDATE
+            'INSERT INTO range_polar (day, sector, max_dist_nm, mmsi, ts) VALUES %s ON DUPLICATE KEY UPDATE
              mmsi = IF(VALUES(max_dist_nm) > max_dist_nm, VALUES(mmsi), mmsi),
+             ts = IF(VALUES(max_dist_nm) > max_dist_nm, VALUES(ts), ts),
              max_dist_nm = GREATEST(max_dist_nm, VALUES(max_dist_nm))',
             $rows
         );
+
+        $rows = [];
+        foreach ($this->sigBand as $key => $b) {
+            [$day, $bin, $oct] = explode('|', $key);
+            $rows[] = [$day, (int) $bin, (int) $oct, $b['n'], round($b['sum'], 2), round($b['min'], 1), round($b['max'], 1)];
+        }
+        self::bulk(
+            'INSERT INTO signal_band (day, bin, octant, n, sig_sum, sig_min, sig_max) VALUES %s ON DUPLICATE KEY UPDATE
+             n = n + VALUES(n), sig_sum = sig_sum + VALUES(sig_sum),
+             sig_min = LEAST(sig_min, VALUES(sig_min)), sig_max = GREATEST(sig_max, VALUES(sig_max))',
+            $rows
+        );
+        self::bulk('INSERT INTO destination_change (ts, mmsi, old_dest, new_dest) VALUES %s', $this->destChanges);
     }
 
     /** @param array<int, array<int, mixed>> $rows */

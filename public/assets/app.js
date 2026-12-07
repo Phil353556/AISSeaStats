@@ -13,14 +13,20 @@
     'all': { days: 3650, period: 'month', months: 0 }
   };
   var VIEW_KEY = 'aisseastats-view';
-  var state = { range: '30', topBy: 'passages', charts: {}, maps: {}, fitRange: null };
+  // Rows per page of the Top vessels and Regulars cards are remembered; the page itself goes back to 1 on change.
+  var PAGE_SIZES = [10, 20, 50, 100];
+  var state = { range: '30', topBy: 'passages', topLimit: 10, regLimit: 10, topPage: 0, regPage: 0, charts: {}, maps: {}, fitRange: null };
   try {
     var saved = JSON.parse(localStorage.getItem(VIEW_KEY) || '{}');
     if (saved && RANGES[saved.range]) { state.range = saved.range; }
     if (saved && /^(passages|days|length|speed|distance)$/.test(saved.topBy || '')) { state.topBy = saved.topBy; }
+    if (saved && PAGE_SIZES.indexOf(saved.topLimit) >= 0) { state.topLimit = saved.topLimit; }
+    if (saved && PAGE_SIZES.indexOf(saved.regLimit) >= 0) { state.regLimit = saved.regLimit; }
   } catch (e) { /* storage unavailable: defaults */ }
   function saveView() {
-    try { localStorage.setItem(VIEW_KEY, JSON.stringify({ range: state.range, topBy: state.topBy })); } catch (e) { /* ignore */ }
+    try {
+      localStorage.setItem(VIEW_KEY, JSON.stringify({ range: state.range, topBy: state.topBy, topLimit: state.topLimit, regLimit: state.regLimit }));
+    } catch (e) { /* ignore */ }
   }
   function range() { return RANGES[state.range]; }
   var NB = '\u00a0'; // keeps "12 NM", "2 h" on one line
@@ -129,7 +135,8 @@
   function zoneLabel(z) {
     if (z == null) { return '?'; }
     if (z === 'STATION') { return t('zone.station'); }
-    var key = 'dir.' + z;
+    // Compass sectors in full in routes ("Ouest → Ouest", 1.2.0): the one-letter "O" of French looked like a zero.
+    var key = 'dirfull.' + z;
     return cfg.i18n[key] ? t(key) : z;
   }
   function vlink(v) {
@@ -181,7 +188,7 @@
       return existing;
     }
     if (existing) { existing.destroy(); }
-    config.plugins = (config.plugins || []).concat(id === 'chart-counts' ? [midnightPlugin] : []);
+    config.plugins = (config.plugins || []).concat(id === 'chart-counts' ? [midnightPlugin, eventPlugin] : []);
     state.charts[id] = new Chart($(id), config);
     return state.charts[id];
   }
@@ -215,6 +222,20 @@
   }
 
   // ---------- Vessel counts ----------
+  // Distance bands of the vessel chart (also the squares of a bar's vessel list; colours match .band-0 to .band-3 in app.css).
+  function bandDefs(lim) {
+    lim = lim || [20, 50];
+    return [
+      { label: '< ' + lim[0] + NB + 'NM', color: css('--series-1') },
+      { label: lim[0] + '–' + lim[1] + NB + 'NM', color: css('--series-3') },
+      { label: '≥ ' + lim[1] + NB + 'NM', color: css('--series-2') },
+      { label: t('counts.band_unknown'), color: hexA(css('--text-3'), 0.45) }
+    ];
+  }
+  function bandSquare(k, label) {
+    return '<span class="band-sq band-' + k + '" role="img" aria-label="' + esc(label) + '" title="' + esc(label) + '"></span>';
+  }
+
   function renderCounts(data) {
     var s = data.series;
     var narrow = $('chart-counts').parentNode.clientWidth < 620;
@@ -232,35 +253,60 @@
       if (data.period === 'month') { return new Intl.DateTimeFormat(locale, { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(new Date(p.t + '-01T00:00:00Z')); }
       return new Intl.DateTimeFormat(locale, { weekday: 'long', day: 'numeric', month: 'long', timeZone: 'UTC' }).format(new Date(p.t + 'T00:00:00Z'));
     }
-    var color = css('--series-1');
+    // Vessels stacked by distance band; the band of a vessel is its furthest position in that hour, day or month.
+    var BANDS = bandDefs(data.bands);
+    var rows = s.map(function (p) {
+      var b = (p.bands || [p.vessels, 0, 0, 0]).slice();
+      var sum = b[0] + b[1] + b[2] + b[3];
+      if (p.vessels > sum) { b[3] += p.vessels - sum; } // hour not split yet: shown as "unknown"
+      return b;
+    });
+    function total(i) { var b = rows[i]; return b[0] + b[1] + b[2] + b[3]; }
+    var shown = BANDS.map(function (_, k) { return k === 0 || rows.some(function (b) { return b[k] > 0; }); });
+    var order = [];
+    shown.forEach(function (on, k) { if (on) { order.push(k); } });
+    // Rounded top only on the highest non-empty segment of each bar; 2 px surface gap between segments.
+    var topOf = rows.map(function (b) { var top = -1; order.forEach(function (k) { if (b[k] > 0) { top = k; } }); return top; });
+    var surface = css('--surface');
+    var datasets = order.map(function (k) {
+      return {
+        label: BANDS[k].label,
+        bandIndex: k,
+        data: rows.map(function (b) { return b[k]; }),
+        backgroundColor: BANDS[k].color,
+        hoverBackgroundColor: BANDS[k].color,
+        borderColor: surface,
+        borderWidth: function (ctx) { return topOf[ctx.dataIndex] === k ? 0 : { top: 2 }; },
+        borderRadius: function (ctx) { return topOf[ctx.dataIndex] === k ? { topLeft: 4, topRight: 4 } : 0; },
+        borderSkipped: 'bottom',
+        maxBarThickness: 28,
+        categoryPercentage: 0.86,
+        barPercentage: 0.92,
+        stack: 'v'
+      };
+    });
     makeChart('chart-counts', {
       type: 'bar',
-      data: {
-        labels: labels,
-        datasets: [{
-          label: t('counts.vessels'),
-          data: s.map(function (p) { return p.vessels; }),
-          backgroundColor: color,
-          hoverBackgroundColor: css('--accent'),
-          borderRadius: { topLeft: 4, topRight: 4 },
-          borderSkipped: 'bottom',
-          maxBarThickness: 28,
-          categoryPercentage: 0.86,
-          barPercentage: 0.92
-        }]
-      },
+      data: { labels: labels, datasets: datasets },
       options: {
         responsive: true, maintainAspectRatio: false,
         interaction: { mode: 'index', intersect: false },
         plugins: {
-          legend: { display: false },
+          legend: {
+            display: datasets.length > 1, position: 'top', align: 'end',
+            labels: { boxWidth: 10, boxHeight: 10, usePointStyle: true, pointStyle: 'rectRounded', padding: 12 },
+            onClick: function () { /* bands stay visible: totals must add up */ }
+          },
           tooltip: {
+            filter: function (item) { return item.raw > 0; },
+            itemSort: function (a, b) { return b.datasetIndex - a.datasetIndex; },
             callbacks: {
               title: function (items) { return barTitle(items[0].dataIndex); },
-              label: function (item) { return ' ' + t('counts.vessels_n', { n: num(item.raw) }); },
+              label: function (item) { return ' ' + t('counts.band_n', { b: item.dataset.label, n: num(item.raw) }); },
               afterBody: function (items) {
-                var p = s[items[0].dataIndex];
-                var lines = [t('counts.msgs_n', { n: num(p.msgs) })];
+                var i = items.length ? items[0].dataIndex : 0;
+                var p = s[i];
+                var lines = [t('counts.vessels_n', { n: num(total(i)) }), t('counts.msgs_n', { n: num(p.msgs) })];
                 if (p['new'] != null) { lines.push(t('counts.new_n', { n: num(p['new']) })); }
                 if (p.range != null) { lines.push(t('counts.range_n', { d: nm(p.range) })); }
                 return lines;
@@ -271,6 +317,7 @@
         scales: {
           x: data.period === 'hour' ? {
             // Every 3 h (6 h on a phone), and the date under each midnight: 00:00 / 29 sept.
+            stacked: true,
             grid: { display: false },
             ticks: {
               autoSkip: false, maxRotation: 0,
@@ -282,28 +329,62 @@
                 return h === 0 ? [this.getLabelForValue(value), fmtDayMonth.format(new Date(p.t * 1000))] : this.getLabelForValue(value);
               }
             }
-          } : { grid: { display: false }, ticks: { maxRotation: 0, autoSkipPadding: 12 } },
-          y: { beginAtZero: true, border: { display: false }, ticks: { precision: 0 }, title: { display: true, text: t('counts.axis') } }
+          } : { stacked: true, grid: { display: false }, ticks: { maxRotation: 0, autoSkipPadding: 12 } },
+          y: { stacked: true, beginAtZero: true, border: { display: false }, ticks: { precision: 0 }, title: { display: true, text: t('counts.axis') } }
         },
         // Click a bar to list the vessels of that hour, day or month.
         onClick: function (evt, elements) {
           if (!elements.length) { return; }
           var i = elements[0].index, p = s[i];
-          if (!p || !p.vessels) { return; }
+          if (!p || !total(i)) { return; }
           showList(data.period === 'hour' ? { by: 'hour', t: p.t } : { by: data.period, value: p.t }, barTitle(i));
         },
         onHover: function (evt, elements) {
-          var p = elements.length ? s[elements[0].index] : null;
-          evt.native.target.style.cursor = p && p.vessels ? 'pointer' : 'default';
+          var ok = elements.length && total(elements[0].index) > 0;
+          evt.native.target.style.cursor = ok ? 'pointer' : 'default';
         }
       }
     });
     var chart = state.charts['chart-counts'];
     chart.$midnights = data.period === 'hour' ? s.map(function (p, i) { return localHour(p.t) === 0 ? i : -1; }).filter(function (i) { return i > 0; }) : [];
+    // Propagation days: a marker above the bar, and a line under the chart.
+    var events = data.events || [];
+    var byDay = {};
+    events.forEach(function (e) { byDay[e.t] = true; });
+    chart.$events = data.period === 'day' ? s.map(function (p, i) { return byDay[p.t] ? { i: i, total: total(i) } : null; }).filter(Boolean) : [];
+    chart.$eventColor = css('--series-2');
     chart.draw();
-    var total = s.reduce(function (a, p) { return a + p.vessels; }, 0);
-    $('counts-note').textContent = total === 0 ? t('counts.empty') : t('counts.note.' + data.period);
+    var sumAll = rows.reduce(function (a, b, i) { return a + total(i); }, 0);
+    $('counts-note').textContent = sumAll === 0 ? t('counts.empty') : t('counts.note.' + data.period);
+    var ev = $('counts-events');
+    if (!events.length) {
+      ev.hidden = true;
+      ev.innerHTML = '';
+    } else {
+      ev.hidden = false;
+      ev.innerHTML = '<span class="ev-mark" aria-hidden="true"></span><b>' + esc(t('prop.title')) + '</b> ' + events.map(function (e) {
+        return esc(t('prop.item', {
+          d: fmtDayShort.format(new Date(e.t + 'T00:00:00Z')), max: nm(e.max), n: num(e.far), th: nm(e.threshold), usual: nm(e.usual)
+        }));
+      }).join(' · ') + ' · <a href="https://dxinfocentre.com/tropo_eur.html" target="_blank" rel="noopener">' + esc(t('prop.forecast')) + '</a>';
+    }
   }
+  // Small triangle above the bar of a propagation day.
+  var eventPlugin = {
+    id: 'propagation',
+    afterDatasetsDraw: function (chart) {
+      var evs = chart.$events || [];
+      if (!evs.length) { return; }
+      var x = chart.scales.x, y = chart.scales.y, ctx = chart.ctx;
+      ctx.save();
+      ctx.fillStyle = chart.$eventColor;
+      evs.forEach(function (e) {
+        var px = x.getPixelForValue(e.i), py = y.getPixelForValue(e.total) - 6;
+        ctx.beginPath(); ctx.moveTo(px - 5, py - 7); ctx.lineTo(px + 5, py - 7); ctx.lineTo(px, py); ctx.closePath(); ctx.fill();
+      });
+      ctx.restore();
+    }
+  };
 
   // ---------- Routes ----------
   function baseMap(el, opts) {
@@ -316,17 +397,193 @@
     var s = cfg.station;
     return (s.lat != null && s.lon != null) ? [Number(s.lat), Number(s.lon)] : null;
   }
-  function arrowHead(from, to, color, weight) {
-    // Small triangle at 62 % of the segment, pointing to the exit.
-    var f = 0.62;
-    var lat = from[0] + (to[0] - from[0]) * f;
-    var lon = from[1] + (to[1] - from[1]) * f;
-    var ang = Math.atan2((to[0] - from[0]), (to[1] - from[1]) * Math.cos(lat * Math.PI / 180));
-    var len = Math.sqrt(Math.pow(to[0] - from[0], 2) + Math.pow((to[1] - from[1]) * Math.cos(lat * Math.PI / 180), 2));
-    var size = len * 0.05 + weight * 0.002;
-    function pt(a, r) { return [lat + Math.sin(a) * r, lon + Math.cos(a) * r / Math.cos(lat * Math.PI / 180)]; }
-    return L.polygon([pt(ang, size), pt(ang + 2.5, size * 0.9), pt(ang - 2.5, size * 0.9)],
-      { color: color, weight: 1, fillColor: color, fillOpacity: 0.95, interactive: false });
+  // Arrow head on a path, sized in pixels (1.1.5): the same size at every zoom, so a short route on a river
+  // is not hidden under its own arrow. Placed at 62 % of the path's length, pointing towards the exit.
+  function arrowLatLngs(map, path, weight) {
+    var pts = path.map(function (ll) { return map.latLngToLayerPoint(ll); });
+    var cum = [0];
+    for (var i = 1; i < pts.length; i++) { cum.push(cum[i - 1] + pts[i].distanceTo(pts[i - 1])); }
+    var total = cum[cum.length - 1];
+    if (total < 1) { return null; }
+    function at(d) {
+      d = Math.max(0, Math.min(total, d));
+      var j = 1;
+      while (j < pts.length - 1 && cum[j] < d) { j++; }
+      var seg = cum[j] - cum[j - 1], f = seg > 0 ? (d - cum[j - 1]) / seg : 0;
+      return L.point(pts[j - 1].x + (pts[j].x - pts[j - 1].x) * f, pts[j - 1].y + (pts[j].y - pts[j - 1].y) * f);
+    }
+    var size = Math.min(9 + weight * 1.5, total / 3);
+    if (size < 4) { return null; }
+    var mid = total * 0.62;
+    var tip = at(mid + size * 0.6), back = at(mid - size * 0.6);
+    var dx = tip.x - back.x, dy = tip.y - back.y, len = Math.sqrt(dx * dx + dy * dy) || 1;
+    var ux = dx / len, uy = dy / len;
+    var base = L.point(tip.x - ux * size, tip.y - uy * size);
+    var half = size * 0.55;
+    return [tip, L.point(base.x - uy * half, base.y + ux * half), L.point(base.x + uy * half, base.y - ux * half)]
+      .map(function (p) { return map.layerPointToLatLng(p); });
+  }
+  function drawArrows() {
+    var map = state.maps.routes;
+    (state.maps.routeArrows || []).forEach(function (a) {
+      var lls = arrowLatLngs(map, a.path, a.weight);
+      if (lls) { a.poly.setLatLngs(lls); a.poly.setStyle({ opacity: 1, fillOpacity: 0.95 }); } else { a.poly.setStyle({ opacity: 0, fillOpacity: 0 }); }
+    });
+  }
+
+  // ---------- TOP Routes: geographic area selection (prototype) ----------
+  function initRouteAreaSelection(map) {
+    if (map._areaSelectionInitialized) { return; }
+    map._areaSelectionInitialized = true;
+
+    var isFrench = cfg.lang === 'fr';
+    var labels = isFrench ? {
+      select: 'Sélectionner une zone', stop: 'Arrêter', help: 'Zoomez puis cliquez-glissez pour dessiner une zone (4° max. en largeur et en hauteur). Clic droit pour valider.',
+      drawing: 'Dessinez un rectangle avec le bouton gauche de la souris.', ready: 'Zone dessinée. Clic droit pour valider.',
+      validated: 'Zone validée.', empty: 'Dessinez d’abord un rectangle.',
+      copy: 'Copier les coordonnées', copied: 'Coordonnées copiées.', clear: 'Effacer'
+    } : {
+      select: 'Select area', stop: 'Stop', help: 'Zoom in, then click and drag to draw an area (max. 4° wide and 4° high). Right-click to confirm.',
+      drawing: 'Drag with the left mouse button to draw a rectangle.', ready: 'Rectangle drawn. Right-click to confirm.',
+      validated: 'Area confirmed.', empty: 'Draw a rectangle first.',
+      copy: 'Copy coordinates', copied: 'Coordinates copied.', clear: 'Clear'
+    };
+
+    var cardHead = $('routes-map').closest('.card').querySelector('.card-head');
+    var tools = document.createElement('div');
+    tools.className = 'route-area-tools';
+    tools.innerHTML =
+      '<button type="button" class="btn secondary" data-area-start>' + esc(labels.select) + '</button>' +
+      '<button type="button" class="btn secondary" data-area-clear hidden>' + esc(labels.clear) + '</button>' +
+      '<span class="route-area-status" data-area-status aria-live="polite">' + esc(labels.help) + '</span>' +
+      '<div class="route-area-result" data-area-result hidden>' +
+        '<code data-area-coords></code>' +
+        '<button type="button" class="btn secondary" data-area-copy>' + esc(labels.copy) + '</button>' +
+      '</div>';
+    cardHead.appendChild(tools);
+
+    var startButton = tools.querySelector('[data-area-start]');
+    var clearButton = tools.querySelector('[data-area-clear]');
+    var status = tools.querySelector('[data-area-status]');
+    var result = tools.querySelector('[data-area-result]');
+    var coords = tools.querySelector('[data-area-coords]');
+    var copyButton = tools.querySelector('[data-area-copy]');
+    var selection = { active: false, start: null, rectangle: null, bounds: null, text: '' };
+
+    function setStatus(message) { status.textContent = message; }
+    function stopMode() {
+      selection.active = false;
+      map.dragging.enable();
+      map.getContainer().style.cursor = '';
+      startButton.textContent = labels.select;
+      startButton.classList.remove('on');
+    }
+    function clearSelection() {
+      if (selection.rectangle) { map.removeLayer(selection.rectangle); }
+      selection.rectangle = null;
+      selection.start = null;
+      selection.bounds = null;
+      selection.text = '';
+      result.hidden = true;
+      clearButton.hidden = true;
+      setStatus(labels.help);
+    }
+    function startMode() {
+      clearSelection();
+      selection.active = true;
+      map.dragging.disable();
+      map.getContainer().style.cursor = 'crosshair';
+      startButton.textContent = labels.stop;
+      startButton.classList.add('on');
+      setStatus(labels.drawing);
+    }
+    function updateRectangle(latlng) {
+      if (!selection.start || !selection.rectangle) { return; }
+      var dLat = Math.max(-4, Math.min(4, latlng.lat - selection.start.lat));
+      var rawDLon = latlng.lng - selection.start.lng;
+      // Use the shortest longitude direction when the selection crosses the date line.
+      var dLon = ((rawDLon + 540) % 360) - 180;
+      dLon = Math.max(-4, Math.min(4, dLon));
+      var endLat = Math.max(-90, Math.min(90, selection.start.lat + dLat));
+      var endLon = selection.start.lng + dLon;
+      var south = Math.min(selection.start.lat, endLat);
+      var north = Math.max(selection.start.lat, endLat);
+      var west = Math.min(selection.start.lng, endLon);
+      var east = Math.max(selection.start.lng, endLon);
+      selection.bounds = L.latLngBounds([south, west], [north, east]);
+      selection.rectangle.setBounds(selection.bounds);
+    }
+    function onMouseDown(e) {
+      if (!selection.active || !e.originalEvent || e.originalEvent.button !== 0) { return; }
+      selection.start = e.latlng;
+      if (selection.rectangle) { map.removeLayer(selection.rectangle); }
+      selection.rectangle = L.rectangle([e.latlng, e.latlng], {
+        color: css('--accent'), weight: 2, fillColor: css('--accent'), fillOpacity: 0.15,
+        dashArray: '6 4', interactive: false
+      }).addTo(map);
+      selection.bounds = L.latLngBounds(e.latlng, e.latlng);
+      setStatus(labels.ready);
+      if (e.originalEvent.preventDefault) { e.originalEvent.preventDefault(); }
+    }
+    function onMouseMove(e) {
+      if (selection.active && selection.start) { updateRectangle(e.latlng); }
+    }
+    function onMouseUp() {
+      if (selection.active && selection.start) { setStatus(labels.ready); }
+    }
+    function onContextMenu(e) {
+      if (!selection.active) { return; }
+      if (e.originalEvent && e.originalEvent.preventDefault) { e.originalEvent.preventDefault(); }
+      if (!selection.rectangle || !selection.bounds) { setStatus(labels.empty); return; }
+      var b = selection.bounds;
+      var values = {
+        west: b.getWest(), south: b.getSouth(),
+        east: b.getEast(), north: b.getNorth()
+      };
+      selection.text = 'west=' + values.west.toFixed(6) +
+        ', south=' + values.south.toFixed(6) +
+        ', east=' + values.east.toFixed(6) +
+        ', north=' + values.north.toFixed(6);
+      selection.copyText = [
+        values.west.toFixed(6), values.south.toFixed(6),
+        values.east.toFixed(6), values.north.toFixed(6)
+      ].join(',');
+      coords.textContent = selection.text;
+      result.hidden = false;
+      clearButton.hidden = false;
+      setStatus(labels.validated);
+      stopMode();
+    }
+
+    map.on('mousedown', onMouseDown);
+    map.on('mousemove', onMouseMove);
+    map.on('mouseup', onMouseUp);
+    map.on('contextmenu', onContextMenu);
+
+    startButton.addEventListener('click', function () {
+      if (selection.active) { stopMode(); setStatus(labels.help); }
+      else { startMode(); }
+    });
+    clearButton.addEventListener('click', function () {
+      stopMode();
+      clearSelection();
+    });
+    copyButton.addEventListener('click', function () {
+      if (!selection.text) { return; }
+      var copied = function () { setStatus(labels.copied); };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(selection.copyText).then(copied).catch(function () {
+          setStatus(selection.text);
+        });
+      } else {
+        var input = document.createElement('textarea');
+        input.value = selection.copyText;
+        document.body.appendChild(input);
+        input.select();
+        try { document.execCommand('copy'); copied(); } catch (e) { setStatus(selection.text); }
+        document.body.removeChild(input);
+      }
+    });
   }
   function renderRoutes(data) {
     var el = $('routes-map');
@@ -334,6 +591,8 @@
     if (!state.maps.routes) {
       state.maps.routes = baseMap(el);
       state.maps.routesLayer = L.layerGroup().addTo(state.maps.routes);
+      state.maps.routes.on('zoomend', drawArrows);
+      initRouteAreaSelection(state.maps.routes);
     }
     var map = state.maps.routes;
     var layer = state.maps.routesLayer;
@@ -348,18 +607,24 @@
     var routes = data.routes || [];
     var max = routes.length ? Number(routes[0].passages) : 1;
     var lines = [];
-    routes.forEach(function (r, i) {
-      var a = [Number(r.from_lat), Number(r.from_lon)];
-      var b = [Number(r.to_lat), Number(r.to_lon)];
-      var w = 2 + 6 * (Number(r.passages) / max);
+    state.maps.routeArrows = [];
+    // Least used routes first, so the busiest are drawn on top.
+    routes.slice().reverse().forEach(function (r) {
+      var i = routes.indexOf(r);
+      // The route's most typical real track when positions are still kept, else a straight line entry → exit.
+      var path = (r.path && r.path.length > 1) ? r.path : [[Number(r.from_lat), Number(r.from_lon)], [Number(r.to_lat), Number(r.to_lon)]];
+      var w = 2 + 4 * (Number(r.passages) / max);
       var op = 0.95 - i * 0.06;
-      var line = L.polyline([a, b], { color: color, weight: w, opacity: op, lineCap: 'round' })
+      var line = L.polyline(path, { color: color, weight: w, opacity: op, lineCap: 'round', lineJoin: 'round', smoothFactor: 1.5 })
         .bindTooltip(esc(zoneLabel(r.from)) + ' → ' + esc(zoneLabel(r.to)) + ' · ' + esc(t('routes.passages_n', { n: num(r.passages) })), { sticky: true });
       line.addTo(layer);
-      arrowHead(a, b, color, w).addTo(layer);
-      L.circleMarker(a, { radius: 3, color: color, weight: 1, fillColor: css('--surface'), fillOpacity: 1, interactive: false }).addTo(layer);
-      lines.push(line);
-      bounds.push(a, b);
+      // Outlined in the background colour so the arrow stands out on its own line.
+      var poly = L.polygon([path[0], path[0], path[0]], { color: css('--surface'), weight: 1.5, fillColor: color, fillOpacity: 0.95, interactive: false }).addTo(layer);
+      state.maps.routeArrows.push({ path: path, weight: w, poly: poly });
+      line.arrow = poly;
+      L.circleMarker(path[0], { radius: 3, color: color, weight: 1, fillColor: css('--surface'), fillOpacity: 1, interactive: false }).addTo(layer);
+      lines[i] = line;
+      bounds = bounds.concat(path);
     });
     // Re-centre only when the period changes, not on the automatic refresh (keeps the user's zoom).
     if (state.fitRange !== state.range) {
@@ -372,7 +637,8 @@
         map.setView([48.5, 3], 5);
       }
     }
-    setTimeout(function () { map.invalidateSize(); }, 50);
+    drawArrows();
+    setTimeout(function () { map.invalidateSize(); drawArrows(); }, 50);
 
     var list = $('routes-list');
     if (!routes.length) {
@@ -386,8 +652,14 @@
       }).join('');
       Array.prototype.forEach.call(list.querySelectorAll('li[data-i]'), function (li) {
         var line = lines[Number(li.getAttribute('data-i'))];
-        li.addEventListener('mouseenter', function () { line.setStyle({ color: css('--series-2') }); line.bringToFront(); });
-        li.addEventListener('mouseleave', function () { line.setStyle({ color: color }); });
+        li.addEventListener('mouseenter', function () {
+          line.setStyle({ color: css('--series-2') }); line.bringToFront();
+          if (line.arrow) { line.arrow.setStyle({ fillColor: css('--series-2') }); line.arrow.bringToFront(); }
+        });
+        li.addEventListener('mouseleave', function () {
+          line.setStyle({ color: color });
+          if (line.arrow) { line.arrow.setStyle({ fillColor: color }); }
+        });
       });
     }
     var dest = data.destinations || [];
@@ -397,13 +669,48 @@
     }).join('') : '<li class="empty">' + esc(t('routes.no_dest')) + '</li>';
   }
 
+  // ---------- Paging (Top vessels, Regulars) ----------
+  // Rows per page and previous / next; hidden while everything fits on the smallest page.
+  function renderPager(id, data, go) {
+    var el = $(id);
+    var total = data.total || 0, limit = data.limit || PAGE_SIZES[0], page = data.page || 0;
+    if (total <= PAGE_SIZES[0]) { el.hidden = true; el.innerHTML = ''; return; }
+    var last = Math.max(0, Math.ceil(total / limit) - 1);
+    var a = page * limit + 1, b = Math.min(total, (page + 1) * limit);
+    el.hidden = false;
+    el.innerHTML = '<div class="seg small" role="group" aria-label="' + esc(t('pager.per_page')) + '">' + PAGE_SIZES.map(function (n) {
+      return '<button type="button" data-size="' + n + '" class="' + (n === limit ? 'on' : '') + '" aria-pressed="' + (n === limit) + '">' + n + '</button>';
+    }).join('') + '</div>' +
+      '<div class="pager-nav"><button type="button" class="icon-btn" data-page="' + (page - 1) + '"' + (page <= 0 ? ' disabled' : '') +
+      ' aria-label="' + esc(t('pager.prev')) + '">‹</button>' +
+      '<span class="pager-pos">' + esc(t('pager.range', { a: num(a), b: num(b), n: num(total) })) + '</span>' +
+      '<button type="button" class="icon-btn" data-page="' + (page + 1) + '"' + (page >= last ? ' disabled' : '') +
+      ' aria-label="' + esc(t('pager.next')) + '">›</button></div>';
+    el.onclick = function (e) {
+      var btn = e.target.closest('button');
+      if (!btn || btn.disabled) { return; }
+      // From the bottom of a long page, bring the card's title back on screen so the new page starts in view.
+      var card = el.closest('.card');
+      if (card && card.getBoundingClientRect().top < parseFloat(getComputedStyle(card).scrollMarginTop || '0')) { card.scrollIntoView({ block: 'start' }); }
+      if (btn.hasAttribute('data-size')) {
+        var n = Number(btn.getAttribute('data-size'));
+        if (n !== limit) { go(Math.floor(page * limit / n), n); } // keep the first row shown on screen
+      } else {
+        go(Math.max(0, Math.min(last, Number(btn.getAttribute('data-page')))), limit);
+      }
+    };
+  }
+
   // ---------- Top vessels ----------
   function renderTop(data) {
     var tbody = $('top-table').querySelector('tbody');
+    state.topPage = data.page || 0;
+    renderPager('top-pager', data, function (page, limit) { state.topPage = page; state.topLimit = limit; saveView(); loadTop(); });
     if (!data.rows.length) {
       tbody.innerHTML = '<tr><td class="empty">' + esc(t('top.empty')) + '</td></tr>';
       return;
     }
+    var first = (data.page || 0) * (data.limit || 0);
     tbody.innerHTML = data.rows.map(function (v, i) {
       var val;
       switch (data.by) {
@@ -413,20 +720,29 @@
         case 'distance': val = nm(v.value); break;
         default: val = t('top.passages_n', { n: num(v.value) });
       }
-      return '<tr><td class="rank-n">' + (i + 1) + '</td><td>' + '<span class="flag" title="' + esc(v.country || '') + '">' +
+      return '<tr><td class="rank-n">' + (first + i + 1) + '</td><td>' + '<span class="flag" title="' + esc(v.country || '') + '">' +
         flag(v.country) + '</span>' + vlink(v) + '<span class="type">' + esc(typeLabel(v.shiptype, v.vclass)) +
         (v.length_m ? ' · ' + num(v.length_m) + NB + 'm' : '') + '</span></td><td class="r">' + esc(val) + '</td></tr>';
     }).join('');
   }
 
   // ---------- Remarkable ----------
+  // The tags above the list are filters (1.2.0, issue #4): one click shows only that kind of vessel, a second
+  // click shows them all again. The counts stay those of all interesting vessels.
   function renderRemarkable(data) {
     var c = data.counts || {};
+    var on = data.tag || '';
     var keys = Object.keys(c).sort(function (a, b) { return c[b] - c[a]; });
-    $('remarkable-counts').innerHTML = keys.map(function (k) { return tagChip(k, c[k]); }).join('');
+    $('remarkable-counts').innerHTML = keys.map(function (k) {
+      var d = TAG_ICONS[k] || TAG_ICONS.watchlist;
+      var pressed = k === on;
+      return '<button type="button" class="chip chip-filter' + (pressed ? ' on' : '') + (on && !pressed ? ' off' : '') + '" data-tag="' + esc(k) + '" aria-pressed="' + pressed + '"' +
+        ' title="' + esc(pressed ? t('remarkable.filter_all') : t('remarkable.filter_only')) + '"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="' + d + '"/></svg>' +
+        esc(t('tag.' + k)) + ' <span class="n">' + num(c[k]) + '</span></button>';
+    }).join('');
     var list = $('remarkable-list');
     if (!data.rows.length) {
-      list.innerHTML = '<li class="empty">' + esc(t('remarkable.empty')) + '</li>';
+      list.innerHTML = '<li class="empty">' + esc(t(on ? 'remarkable.empty_tag' : 'remarkable.empty')) + '</li>';
       return;
     }
     list.innerHTML = data.rows.map(function (v) {
@@ -475,7 +791,113 @@
     }));
   }
 
+  // ---------- Traffic density (heatmap of tracks) ----------
+  // Same colours as .density-ramp in app.css.
+  var DENSITY_GRADIENT = { 0.2: '#3987e5', 0.45: '#19b37f', 0.7: '#f2c230', 1: '#f0551e' };
+  var fmtDayLong = new Intl.DateTimeFormat(locale, { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
+  // Radius in pixels of a cell of about 1.1 km at the current zoom, so the heat keeps its real size.
+  function densityRadius(map) {
+    var lat = map.getCenter().lat;
+    var mPerPx = 40075016.686 * Math.cos(lat * Math.PI / 180) / Math.pow(2, map.getZoom() + 8);
+    var r = 1100 / mPerPx;
+    return Math.max(5, Math.min(48, r * 1.25)); // a little wider than a cell: neighbouring cells merge into a lane
+  }
+  // Range by direction drawn on the density map (1.1.4): for each 10° sector, the furthest position of the period
+  // (solid) and the all-time record (dashed), as a stepped outline around the station, like the range chart.
+  function destPoint(lat, lon, bearingDeg, nmDist) {
+    var R = 3440.065, d = nmDist / R, b = bearingDeg * Math.PI / 180;
+    var p1 = lat * Math.PI / 180, l1 = lon * Math.PI / 180;
+    var p2 = Math.asin(Math.sin(p1) * Math.cos(d) + Math.cos(p1) * Math.sin(d) * Math.cos(b));
+    var l2 = l1 + Math.atan2(Math.sin(b) * Math.sin(d) * Math.cos(p1), Math.cos(d) - Math.sin(p1) * Math.sin(p2));
+    return [p2 * 180 / Math.PI, ((l2 * 180 / Math.PI) + 540) % 360 - 180];
+  }
+  function rangeOutline(st, values) {
+    var pts = [];
+    for (var i = 0; i < 36; i++) {
+      var d = Number(values[i]) || 0;
+      // Arc of the sector at its range (every 2°), so a long range reads as a wedge, not a spike.
+      for (var a = i * 10; a <= i * 10 + 10; a += 2) { pts.push(d > 0 ? destPoint(st[0], st[1], a, d) : st); }
+    }
+    return pts;
+  }
+  function drawDensityRange() {
+    var g = state.maps.densityRange;
+    var st = stationLatLng();
+    if (!g || !st || !last.polar) { return; }
+    g.period.clearLayers();
+    g.all.clearLayers();
+    var c1 = css('--series-1'), c3 = css('--text-2');
+    if (Math.max.apply(null, last.polar.period || [0]) > 0) {
+      L.polygon(rangeOutline(st, last.polar.period), { color: c1, weight: 2, fillColor: c1, fillOpacity: 0.06, interactive: false }).addTo(g.period);
+    }
+    if (Math.max.apply(null, last.polar.all || [0]) > 0) {
+      L.polygon(rangeOutline(st, last.polar.all), { color: c3, weight: 1.5, dashArray: '5 5', fill: false, interactive: false }).addTo(g.all);
+    }
+  }
+
+  function renderDensity(data) {
+    var el = $('density-map');
+    if (typeof L.heatLayer !== 'function') { return; }
+    if (!state.maps.density) {
+      state.maps.density = baseMap(el, { maxZoom: 13, zoomSnap: 0.5 });
+      state.maps.densityStation = L.layerGroup().addTo(state.maps.density);
+      state.maps.densityHeat = L.heatLayer([], { minOpacity: 0.35, maxZoom: 13, max: 1, gradient: DENSITY_GRADIENT }).addTo(state.maps.density);
+      // Range outlines, each one can be hidden from the map's layer control.
+      state.maps.densityRange = { period: L.layerGroup().addTo(state.maps.density), all: L.layerGroup().addTo(state.maps.density) };
+      var overlays = {};
+      overlays[esc(t('density.range_period'))] = state.maps.densityRange.period;
+      overlays[esc(t('density.range_all'))] = state.maps.densityRange.all;
+      L.control.layers(null, overlays, { collapsed: window.innerWidth < 600, position: 'topright' }).addTo(state.maps.density);
+      state.maps.density.on('zoomend', function () {
+        var r = densityRadius(state.maps.density);
+        state.maps.densityHeat.setOptions({ radius: r, blur: r * 0.85 });
+      });
+    }
+    var map = state.maps.density;
+    var cells = data.cells || [];
+    // Logarithmic intensity: quiet lanes stay visible next to a busy port.
+    var lmax = Math.log(1 + (data.max || 1));
+    var pts = cells.map(function (c) { return [c[0], c[1], Math.log(1 + c[2]) / lmax]; });
+    state.maps.densityStation.clearLayers();
+    var st = stationLatLng();
+    if (st) {
+      L.circleMarker(st, { radius: 6, color: css('--surface'), weight: 2, fillColor: css('--series-2'), fillOpacity: 1 })
+        .bindTooltip(esc(cfg.station.name)).addTo(state.maps.densityStation);
+    }
+    if (state.densityRange !== state.range) {
+      state.densityRange = state.range;
+      map.invalidateSize(); // the card may have just been laid out: frame with the real map size
+      // Frame the busiest areas (the first 2,000, sorted by the server), not the odd far-away cell.
+      var b = cells.slice(0, 2000).map(function (c) { return [c[0], c[1]]; });
+      if (st) { b.push(st); }
+      if (!cells.length && st && last.polar && last.polar.period) { b = b.concat(rangeOutline(st, last.polar.period)); }
+      if (b.length > 1) { map.fitBounds(b, { padding: [16, 16], maxZoom: 11 }); } else if (st) { map.setView(st, 9); } else { map.setView([48.5, 3], 5); }
+    }
+    var r = densityRadius(map);
+    state.maps.densityHeat.setOptions({ radius: r, blur: r * 0.85 });
+    state.maps.densityHeat.setLatLngs(pts);
+    drawDensityRange();
+    setTimeout(function () { map.invalidateSize(); }, 50);
+    var note = cells.length ? t('density.note', { n: num(cells.length) }) : t('density.empty');
+    // After an update the worker first goes through the positions already kept: say how far it is.
+    if (data.computed_until && data.computed_until < Date.now() / 1000 - 2 * 3600) {
+      note = t('density.catching_up', { d: fmtDateTime.format(new Date(data.computed_until * 1000)) }) + (cells.length ? ' ' + note : '');
+    }
+    var since = range().days != null ? new Date(Date.now() - (range().days - 1) * 86400000).toISOString().slice(0, 10) : '0000-00-00';
+    if (cells.length && data.first_day && data.first_day > since) {
+      note += ' ' + t('density.since', { d: fmtDayLong.format(new Date(data.first_day + 'T00:00:00Z')) });
+    }
+    if (data.truncated) { note += ' ' + t('density.truncated'); }
+    $('density-note').textContent = note;
+  }
+
   // ---------- Range polar ----------
+  // Date (with year) and, when known, time of a range record; older records only have their day.
+  var fmtRecTime = dtf({ day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+  var fmtRecDay = new Intl.DateTimeFormat(locale, { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+  function recordWhen(r) {
+    return r.ts ? fmtRecTime.format(new Date(r.ts * 1000)) : fmtRecDay.format(new Date(r.day + 'T00:00:00Z'));
+  }
   function renderPolar(data) {
     var labels = [];
     for (var i = 0; i < 36; i++) {
@@ -499,7 +921,16 @@
           legend: { position: 'bottom', labels: { boxWidth: 12, boxHeight: 2 } },
           tooltip: { callbacks: {
             title: function (items) { return t('range.sector', { a: items[0].dataIndex * 10, b: items[0].dataIndex * 10 + 10 }); },
-            label: function (i) { return ' ' + i.dataset.label + ' : ' + nmKm(i.raw); }
+            label: function (i) { return ' ' + i.dataset.label + ' : ' + nmKm(i.raw); },
+            // Who set the record and when; said once when the period's record is the all-time one.
+            afterLabel: function (i) {
+              var recs = i.datasetIndex === 0 ? data.period_rec : data.all_rec;
+              var r = recs && recs[i.dataIndex];
+              if (!r || !(i.raw > 0)) { return ''; }
+              var p = data.period_rec && data.period_rec[i.dataIndex];
+              if (i.datasetIndex === 1 && p && p.mmsi === r.mmsi && p.day === r.day && data.period[i.dataIndex] === i.raw) { return ''; }
+              return '   ' + vname(r) + ' · ' + recordWhen(r);
+            }
           } }
         },
         scales: { r: { beginAtZero: true, angleLines: { color: css('--grid') }, grid: { color: css('--grid') },
@@ -509,6 +940,133 @@
     });
     var maxP = Math.max.apply(null, data.period);
     $('range-note').textContent = maxP > 0 ? t('range.note', { d: nmKm(maxP) }) : t('range.empty');
+    var far = data.furthest || [];
+    $('furthest-list').innerHTML = far.length ? far.map(function (v) {
+      return '<li><span class="rank-main"><span class="flag">' + flag(v.country) + '</span>' + vlink(v) +
+        '<span class="type">' + esc((v.ts ? fmtDateTime.format(new Date(v.ts * 1000)) : (v.day ? fmtDayShort.format(new Date(v.day + 'T00:00:00Z')) : '')) +
+          (v.dir ? ' · ' + t('dir.' + v.dir) : '')) + '</span></span>' +
+        '<span class="val">' + esc(nm(v.dist)) + '</span></li>';
+    }).join('') : '<li class="empty">' + esc(t('range.empty')) + '</li>';
+  }
+
+  // ---------- Durations ----------
+  function dur(sec) {
+    sec = Math.max(0, Number(sec) || 0);
+    if (sec < 3600) { return t('time.minutes', { n: Math.max(1, Math.round(sec / 60)) }); }
+    if (sec < 3 * 3600 && Math.round(sec / 60) % 60 !== 0) {
+      var m = Math.round(sec / 60);
+      return t('dur.hm', { h: Math.floor(m / 60), m: String(m % 60).padStart(2, '0') });
+    }
+    if (sec < 48 * 3600) { return t('time.hours', { n: Math.round(sec / 3600) }); }
+    return t('dur.days', { n: nf1.format(sec / 86400) });
+  }
+
+  // ---------- Regulars (time between passages) ----------
+  function renderRegulars(data) {
+    var tbody = $('regulars-table').querySelector('tbody');
+    var rows = data.rows || [];
+    state.regPage = data.page || 0;
+    renderPager('regulars-pager', data, function (page, limit) { state.regPage = page; state.regLimit = limit; saveView(); loadRegulars(); });
+    if (!rows.length) {
+      tbody.innerHTML = '<tr><td class="empty">' + esc(t('reg.empty')) + '</td></tr>';
+      return;
+    }
+    var first = (data.page || 0) * (data.limit || 0);
+    tbody.innerHTML = rows.map(function (v, i) {
+      return '<tr><td class="rank-n">' + (first + i + 1) + '</td><td><span class="flag" title="' + esc(v.country || '') + '">' + flag(v.country) + '</span>' +
+        vlink(v) + '<span class="type">' + esc(typeLabel(v.shiptype, v.vclass)) + ' · ' + esc(t('top.passages_n', { n: num(v.passages) })) + '</span></td>' +
+        '<td class="r"><span class="reg-every">' + esc(t('reg.every', { d: dur(v.avg) })) + '</span>' +
+        '<span class="type">' + esc(t('reg.spread', { d: dur(v.sd) })) + '</span></td></tr>';
+    }).join('');
+  }
+
+  // ---------- Busiest hours (weekday x hour) ----------
+  var WEEKDAYS = [];
+  (function () {
+    var f = new Intl.DateTimeFormat(locale, { weekday: 'short', timeZone: 'UTC' });
+    var fl = new Intl.DateTimeFormat(locale, { weekday: 'long', timeZone: 'UTC' });
+    for (var d = 0; d < 7; d++) {
+      var date = new Date(Date.UTC(2024, 0, 1 + d)); // 1 Jan 2024 was a Monday
+      WEEKDAYS.push({ s: f.format(date).replace(/\.$/, ''), l: fl.format(date) });
+    }
+  })();
+  function hh(h) { return String(h).padStart(2, '0') + ':00'; }
+  function renderHeatmap(data) {
+    var el = $('heatmap');
+    var max = data.max || 0;
+    if (!data.hours || max <= 0) {
+      el.innerHTML = '<p class="empty">' + esc(t('heat.empty')) + '</p>';
+      $('heatmap-note').textContent = '';
+      return;
+    }
+    var html = '<div class="hm-row hm-head"><span></span>';
+    for (var h = 0; h < 24; h++) { html += '<span class="hm-h' + (h % 6 === 0 ? ' major' : (h % 3 === 0 ? ' minor' : '')) + '">' + (h % 3 === 0 ? h : '') + '</span>'; }
+    html += '</div>';
+    var best = null, low = null;
+    data.cells.forEach(function (row, d) {
+      html += '<div class="hm-row"><span class="hm-day" title="' + esc(WEEKDAYS[d].l) + '">' + esc(WEEKDAYS[d].s) + '</span>';
+      row.forEach(function (v, h) {
+        var tip = WEEKDAYS[d].l + ' ' + hh(h) + '–' + hh((h + 1) % 24) + ' · ' + (v == null ? t('heat.nodata') : t('heat.avg', { n: nf1.format(v) }));
+        html += '<span class="hm-cell' + (v == null ? ' nodata' : '') + '" data-v="' + (v == null ? '' : v) + '" title="' + esc(tip) + '" aria-label="' + esc(tip) + '"></span>';
+        if (v != null) {
+          if (!best || v > best.v) { best = { v: v, d: d, h: h }; }
+          if (!low || v < low.v) { low = { v: v, d: d, h: h }; }
+        }
+      });
+      html += '</div>';
+    });
+    html += '<div class="hm-legend"><span>' + esc(t('heat.less')) + '</span>';
+    for (var k = 1; k <= 5; k++) { html += '<span class="hm-cell" data-v="' + (max * k / 5) + '"></span>'; }
+    html += '<span>' + esc(t('heat.more', { n: nf1.format(max) })) + '</span></div>';
+    el.innerHTML = html;
+    var accent = css('--series-1');
+    Array.prototype.forEach.call(el.querySelectorAll('.hm-cell[data-v]'), function (c) {
+      var v = c.getAttribute('data-v');
+      if (v === '') { return; }
+      c.style.backgroundColor = hexA(accent, 0.1 + 0.9 * Math.min(1, Number(v) / max)); // CSSOM, allowed by the CSP
+    });
+    $('heatmap-note').textContent = t('heat.note', {
+      days: num(data.days),
+      best: WEEKDAYS[best.d].l + ' ' + hh(best.h), bv: nf1.format(best.v),
+      low: WEEKDAYS[low.d].l + ' ' + hh(low.h), lv: nf1.format(low.v)
+    });
+  }
+
+  // ---------- Station reception (uptime) ----------
+  var fmtDayWeek = new Intl.DateTimeFormat(locale, { weekday: 'short', day: '2-digit', month: 'short', timeZone: 'UTC' });
+  function renderUptime(data) {
+    var el = $('uptime');
+    var strip = data.strip || [];
+    var labels = { ok: t('up.ok'), none: t('up.none'), now: t('up.now'), before: t('up.before'), future: '', skip: '' };
+    var html = '<div class="up-row up-head"><span></span>';
+    for (var h = 0; h < 24; h++) { html += '<span class="up-h">' + (h % 6 === 0 ? h : '') + '</span>'; }
+    html += '</div>';
+    strip.forEach(function (r) {
+      var date = new Date(r.day + 'T00:00:00Z');
+      var day = fmtDayWeek.format(date);
+      html += '<div class="up-row"><span class="up-day" title="' + esc(day) + '">' + esc(fmtDayShort.format(date)) + '</span>';
+      r.cells.forEach(function (c, h) {
+        var tip = labels[c] ? day + ' ' + hh(h) + ' · ' + labels[c] : '';
+        html += '<span class="up-cell ' + c + '"' + (tip ? ' title="' + esc(tip) + '" aria-label="' + esc(tip) + '"' : ' aria-hidden="true"') + '></span>';
+      });
+      html += '</div>';
+    });
+    html += '<div class="up-legend"><span class="up-cell ok"></span>' + esc(t('up.ok')) + '<span class="up-cell none"></span>' + esc(t('up.none')) +
+      '<span class="up-cell before"></span>' + esc(t('up.before')) + '</div>';
+    el.innerHTML = html;
+    var sum = $('uptime-summary');
+    if (data.uptime == null) {
+      sum.textContent = t('up.waiting');
+    } else {
+      sum.textContent = t('up.summary', { p: nf1.format(data.uptime), period: periodLabel() }) + ' · ' +
+        (data.gaps_total ? t('up.gaps', { n: num(data.gaps_total), d: dur(data.longest * 3600) }) : t('up.nogap'));
+    }
+    var gl = $('uptime-gaps');
+    gl.innerHTML = (data.gaps || []).map(function (g) {
+      return '<li><span>' + esc(fmtDateTime.format(new Date(g.from * 1000)) + ' → ' + fmtDateTime.format(new Date(g.to * 1000))) + '</span>' +
+        '<span class="val">' + esc(dur(g.hours * 3600)) + '</span></li>';
+    }).join('');
+    gl.hidden = !(data.gaps || []).length;
   }
   function hexA(hex, a) {
     var m = /^#?([0-9a-f]{6})$/i.exec(hex);
@@ -539,10 +1097,11 @@
         [t('vessel.flag'), v.country ? flag(v.country) + ' ' + v.country : null],
         [t('vessel.size'), v.length_m ? v.length_m + ' × ' + (v.beam_m || '?') + ' m' : null],
         [t('vessel.draught'), v.draught_m ? nf1.format(v.draught_m) + ' m' : null],
-        [t('vessel.destination'), v.destination],
+        [t('vessel.destination'), v.destination ? v.destination + (v.destination_name ? ' (' + v.destination_name + ')' : '') : v.destination],
         [t('vessel.first_seen'), fmtDate.format(new Date(v.first_seen * 1000))],
         [t('vessel.last_seen'), fmtDateTime.format(new Date(v.last_seen * 1000)) + ' (' + ago(v.last_seen) + ')'],
         [t('vessel.passages'), num(v.passages) + ' · ' + t('top.days_n', { n: num(v.days_seen) })],
+        [t('vessel.gaps'), v.gaps ? t('vessel.gaps_val', { avg: dur(v.gaps.avg), min: dur(v.gaps.min), max: dur(v.gaps.max) }) : null],
         [t('vessel.max_dist'), nmKm(v.max_dist_nm)],
         [t('vessel.max_speed'), v.max_speed_kn != null ? nf1.format(v.max_speed_kn) + ' kn' : null],
         [t('vessel.msgs'), num(v.msgs)]
@@ -562,7 +1121,7 @@
         (v.trace && v.trace.length ? '<div class="vd-map" id="vd-map"></div>' : '<p class="muted small">' + esc(t('vessel.no_trace')) + '</p>') +
         (passages ? '<div class="vd-passages"><h3 class="sub">' + esc(t('vessel.recent')) + '</h3><ul>' + passages + '</ul></div>' : '') +
         '<div class="vd-links"><span class="muted">' + esc(t('vessel.more')) + '</span>' +
-        '<a href="' + esc(v.links.marinetraffic) + '" target="_blank" rel="noopener">MarineTraffic</a>' +
+        '<a href="' + esc(v.links.aiscatcher) + '" target="_blank" rel="noopener">aiscatcher.org</a>' +
         '<a href="' + esc(v.links.vesselfinder) + '" target="_blank" rel="noopener">VesselFinder</a>' +
         '<a href="' + esc(v.links.shipspotting) + '" target="_blank" rel="noopener">' + esc(t('vessel.shipspotting')) + '</a></div>';
       body.querySelector('.vd-tags').innerHTML = tagChips(v.tags);
@@ -616,7 +1175,7 @@
     if (l) { openList(l); }
   });
   document.addEventListener('keydown', function (e) {
-    if ((e.key === 'Enter' || e.key === ' ') && e.target.matches && e.target.matches('li[data-list]')) {
+    if ((e.key === 'Enter' || e.key === ' ') && e.target.matches && e.target.matches('[data-list][role="button"]')) {
       e.preventDefault();
       openList(e.target);
     }
@@ -627,38 +1186,81 @@
   function openList(el) {
     var kind = el.getAttribute('data-list');
     var params = { by: kind, days: range().days };
-    if (kind === 'route') {
+    if (kind === 'route' || kind === 'link') {
       params.from = el.getAttribute('data-from');
       params.to = el.getAttribute('data-to');
     } else {
       params.value = el.getAttribute('data-value');
     }
+    if (el.getAttribute('data-type')) { params.type = el.getAttribute('data-type'); }
     showList(params, el.getAttribute('data-title'));
   }
   // Lists for one bar of the vessel chart (an hour, a day or a month) carry their own time span.
   var TIME_LISTS = { hour: 1, day: 1, month: 1 };
-  function showList(params, title) {
+  var listReq = 0;
+  function showList(params, title, keep) {
     var dlg = $('list-dialog');
     var body = $('ld-body');
     var kind = params.by;
     var timed = TIME_LISTS[kind] === 1;
-    body.innerHTML = '<p class="muted">' + esc(t('status.loading')) + '</p>';
+    var req = ++listReq;
+    // Changing the sort or the band keeps the list on screen (dimmed) until the new one arrives.
+    if (keep) { body.classList.add('is-loading'); } else { body.innerHTML = '<p class="muted">' + esc(t('status.loading')) + '</p>'; }
     if (!dlg.open) { dlg.showModal(); }
     api('list', params).then(function (d) {
+      if (req !== listReq) { return; } // a newer request is on its way
+      body.classList.remove('is-loading');
       var rows = d.rows || [];
+      // A bar of the vessel chart: a square per vessel for its distance band, and the totals per band.
+      var bands = d.bands ? bandDefs(d.limits) : null;
+      var band = d.band != null ? d.band : null;
+      var sub = timed ? t('list.subtitle_bar', { n: num(rows.length) }) : t('list.subtitle', { n: num(rows.length), p: periodLabel() });
+      if (bands && band !== null) { sub += ' · ' + bands[band].label; }
       var head = '<div class="vd-head"><div><h2 id="ld-title">' + esc(title) + '</h2>' +
-        '<p class="muted small">' + esc(timed ? t('list.subtitle_bar', { n: num(rows.length) }) : t('list.subtitle', { n: num(rows.length), p: periodLabel() })) + '</p></div>' +
+        '<p class="muted small">' + esc(sub) + '</p></div>' +
         '<button type="button" class="icon-btn ld-close" aria-label="' + esc(t('vessel.close')) + '">✕</button></div>';
+      var legend = '';
+      if (bands) {
+        // Each band is a filter: click to show only that band, click again to show them all.
+        legend = '<div class="ld-tools"><ul class="band-legend" aria-label="' + esc(t('list.bands')) + '">' + bands.map(function (b, k) {
+          if (!(k === 0 || d.bands[k] > 0)) { return ''; }
+          var on = band === k;
+          return '<li><button type="button" class="band-filter' + (on ? ' on' : '') + (band !== null && !on ? ' off' : '') + '" data-band="' + k + '" aria-pressed="' + on + '"' +
+            ' title="' + esc(on ? t('list.band_all') : t('list.band_only')) + '">' + bandSquare(k, b.label) + '<span>' + esc(b.label) + '</span> <strong>' + esc(num(d.bands[k])) + '</strong></button></li>';
+        }).join('') + '</ul>' +
+          '<div class="seg small" role="group" aria-label="' + esc(t('list.sort')) + '">' +
+          '<button type="button" data-sort="default" class="' + (d.sort !== 'dist' ? 'on' : '') + '">' + esc(t(kind === 'hour' ? 'list.sort_name' : 'list.sort_msgs')) + '</button>' +
+          '<button type="button" data-sort="dist" class="' + (d.sort === 'dist' ? 'on' : '') + '">' + esc(t('list.sort_dist')) + '</button></div></div>';
+      }
       var table = rows.length ? '<table class="table"><tbody>' + rows.map(function (v) {
         var right = kind === 'route' ? t('top.passages_n', { n: num(v.passages) })
           : (v.msgs != null ? t('counts.msgs_n', { n: num(v.msgs) }) : fmtDateTime.format(new Date(v.last_seen * 1000)));
-        return '<tr><td><span class="flag" title="' + esc(v.country || '') + '">' + flag(v.country) + '</span>' + vlink(v) +
-          '<span class="type">' + esc(typeLabel(v.shiptype, v.vclass)) + (v.length_m ? ' · ' + num(v.length_m) + NB + 'm' : '') + '</span></td>' +
+        var sq = bands ? bandSquare(v.band, bands[v.band] ? bands[v.band].label : '') : '';
+        // Distance rounded down here, so that 19.96 NM reads 19.9 next to its "< 20 NM" square.
+        return '<tr><td>' + sq + '<span class="flag" title="' + esc(v.country || '') + '">' + flag(v.country) + '</span>' + vlink(v) +
+          '<span class="type">' + esc(typeLabel(v.shiptype, v.vclass)) + (v.length_m ? ' · ' + num(v.length_m) + NB + 'm' : '') +
+          (bands && v.dist != null ? ' · ' + nm(Math.floor(v.dist * 10) / 10) : '') + '</span></td>' +
           '<td class="r">' + esc(right) + '</td></tr>';
       }).join('') + '</tbody></table>' : '<p class="empty">' + esc(t('top.empty')) + '</p>';
-      body.innerHTML = head + table + (d.truncated ? '<p class="muted small">' + esc(t('list.truncated')) + '</p>' : '');
+      body.innerHTML = head + legend + table + (d.truncated ? '<p class="muted small">' + esc(t('list.truncated')) + '</p>' : '');
       body.querySelector('.ld-close').addEventListener('click', function () { dlg.close(); });
+      if (bands) {
+        body.querySelector('.ld-tools').addEventListener('click', function (e) {
+          var b = e.target.closest('button');
+          if (!b) { return; }
+          var next = Object.assign({}, params);
+          if (b.hasAttribute('data-sort')) {
+            if (b.getAttribute('data-sort') === 'dist') { next.sort = 'dist'; } else { delete next.sort; }
+          } else {
+            var k = Number(b.getAttribute('data-band'));
+            if (band === k) { delete next.band; } else { next.band = k; }
+          }
+          showList(next, title, true);
+        });
+      }
     }).catch(function () {
+      if (req !== listReq) { return; }
+      body.classList.remove('is-loading');
       body.innerHTML = '<p>' + esc(t('error.load')) + '</p><button type="button" class="btn secondary ld-close">' + esc(t('vessel.close')) + '</button>';
       body.querySelector('.ld-close').addEventListener('click', function () { dlg.close(); });
     });
@@ -710,8 +1312,8 @@
   }
   markOn('range', 'data-range', state.range);
   markOn('top-by', 'data-by', state.topBy);
-  segment('range', 'data-range', function (v) { state.range = v; saveView(); loadCounts(); loadPeriodWidgets(); });
-  segment('top-by', 'data-by', function (v) { state.topBy = v; saveView(); loadTop(); });
+  segment('range', 'data-range', function (v) { state.range = v; state.topPage = 0; state.regPage = 0; saveView(); loadCounts(); loadPeriodWidgets(); });
+  segment('top-by', 'data-by', function (v) { state.topBy = v; state.topPage = 0; saveView(); loadTop(); });
 
   $('theme-toggle').addEventListener('click', function () {
     var root = document.documentElement;
@@ -723,6 +1325,514 @@
     rerender();
   });
   window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', rerender);
+
+  // ---------- Records (1.2.0) ----------
+  var REC_ICONS = { furthest: '📡', largest: '📏', fastest: '💨', rarest_flag: '🏳️', busiest_day: '📈', longest_stay: '⏳', first: '🥇' };
+  function loadRecords() {
+    api('records').then(renderRecords).catch(fail('records'));
+  }
+  function renderRecords(d) {
+    var ul = $('records');
+    var dayFmt = function (day) { return fmtDate.format(new Date(day + 'T12:00:00Z')); };
+    var items = Object.keys(REC_ICONS).map(function (k) {
+      var r = d[k];
+      if (!r) { return ''; }
+      var value, who = '', when = '';
+      switch (k) {
+        case 'furthest':
+          value = nmKm(r.dist);
+          when = r.ts ? fmtDateTime.format(new Date(r.ts * 1000)) : dayFmt(r.day);
+          break;
+        case 'largest': value = num(r.length_m) + NB + 'm' + (r.beam_m ? ' × ' + num(r.beam_m) + NB + 'm' : ''); break;
+        case 'fastest': value = nf1.format(r.speed) + NB + 'kn'; break;
+        case 'rarest_flag':
+          value = flag(r.country) + ' ' + countryName(r.country) + ' (' + t('rec.vessels', { n: num(r.n) }) + ')';
+          break;
+        case 'busiest_day':
+          value = t('rec.vessels', { n: num(r.n) });
+          when = dayFmt(r.day);
+          break;
+        case 'longest_stay': value = duration(r.secs); when = fmtDate.format(new Date(r.ts * 1000)); break;
+        case 'first': value = ''; when = fmtDateTime.format(new Date(r.ts * 1000)); break;
+      }
+      if (r.mmsi) { who = (k === 'rarest_flag' ? esc(t('rec.latest')) + ' ' : (r.country ? flag(r.country) + ' ' : '')) + vlink(r); }
+      if (k === 'busiest_day') {
+        who = '<button type="button" class="rec-link" data-list="day" data-value="' + esc(r.day) + '" data-title="' + esc(dayFmt(r.day)) + '">' +
+          esc(t('rec.see_vessels')) + '</button>';
+      }
+      return '<li><span class="rec-icon" aria-hidden="true">' + REC_ICONS[k] + '</span><div class="rec-body">' +
+        '<div class="rec-label">' + esc(t('rec.' + k)) + '</div>' +
+        '<div class="rec-value">' + (value ? '<strong>' + esc(value) + '</strong>' : '') + (who ? (value ? ' · ' : '') + '<span class="rec-who">' + who + '</span>' : '') + '</div>' +
+        (when ? '<div class="rec-when muted small">' + esc(when) + '</div>' : '') + '</div></li>';
+    }).join('');
+    ul.innerHTML = items || '<li class="muted">' + esc(t('rec.none')) + '</li>';
+    $('records-since').textContent = d.since ? t('rec.since', { d: fmtDate.format(new Date(d.since * 1000)) }) : '';
+  }
+  function duration(s) {
+    s = Number(s) || 0;
+    if (s < 3600) { return t('time.minutes', { n: Math.max(1, Math.round(s / 60)) }); }
+    if (s < 172800) { return Math.floor(s / 3600) + NB + 'h' + NB + String(Math.floor(s % 3600 / 60)).padStart(2, '0'); }
+    return t('time.days', { n: nf1.format(s / 86400) });
+  }
+
+  // ---------- Signal and distance (1.2.0) ----------
+  var DIRS = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+  function loadSignal() {
+    var k = state.range;
+    api('signal', { days: range().days }).then(current(k, function (d) { last.signal = d; renderSignal(d); })).catch(fail('signal'));
+  }
+  function renderSignal(d) {
+    if (state.charts.signal) { state.charts.signal.destroy(); delete state.charts.signal; }
+    var note = $('signal-note');
+    if (!d.bins.length) {
+      note.textContent = t('sig.none');
+      $('chart-signal').parentNode.hidden = true; // no empty chart area
+      return;
+    }
+    $('chart-signal').parentNode.hidden = false;
+    var sec = $('signal-sector').value;
+    var sets = [{
+      label: t('sig.all_dirs'), data: d.bins.map(function (b) { return { x: b.d, y: b.avg, n: b.n }; }),
+      borderColor: css('--series-1'), backgroundColor: css('--series-1'), borderWidth: 2.5, pointRadius: 0, pointHitRadius: 8, tension: 0.25
+    }];
+    if (sec !== '') {
+      sets.push({
+        label: t('dir.' + DIRS[sec]), data: (d.sectors[sec] || []).map(function (b) { return { x: b.d, y: b.avg, n: b.n }; }),
+        borderColor: css('--series-2'), backgroundColor: css('--series-2'), borderWidth: 2, pointRadius: 2, pointHitRadius: 8, tension: 0.25
+      });
+    }
+    var maxD = d.bins[d.bins.length - 1].d;
+    state.charts.signal = new Chart($('chart-signal'), {
+      type: 'line',
+      data: { datasets: sets },
+      options: {
+        responsive: true, maintainAspectRatio: false, parsing: true,
+        interaction: { mode: 'nearest', axis: 'x', intersect: false },
+        scales: {
+          x: { type: 'linear', min: 0, suggestedMax: maxD + 1, title: { display: true, text: t('sig.x') }, grid: { display: false } },
+          y: { title: { display: true, text: t('sig.y') } }
+        },
+        plugins: {
+          legend: { display: sec !== '', labels: { boxWidth: 12, boxHeight: 2 } },
+          tooltip: {
+            callbacks: {
+              title: function (items) { var x = items[0].raw.x; return nf.format(x - 1) + '–' + nf.format(x + 1) + NB + 'NM'; },
+              label: function (c) { return c.dataset.label + ' : ' + nf1.format(c.raw.y) + NB + 'dB (' + t('sig.msgs', { n: num(c.raw.n) }) + ')'; }
+            }
+          }
+        }
+      }
+    });
+    var total = d.bins.reduce(function (a, b) { return a + b.n; }, 0);
+    note.textContent = t('sig.note', { n: num(total), d: nm(maxD + 1) });
+  }
+
+  // ---------- Constellation (1.2.0): destinations (A) and ports network (B) ----------
+  var TYPE_COLORS = {
+    cargo: '#3a9a4a', tanker: '#c8463a', passenger: '#22a3dd', hsc: '#d9a11e', fishing: '#c27a3c', tug: '#3fa7a3',
+    sailing: '#8a63c9', pleasure: '#d660a8', military: '#5b6b3a', pilot: '#e08a1e', authority: '#1f3f8f', service: '#7d8a96',
+    unknown: '#9a998f', other: '#9a998f', sar_aircraft: '#e04f4f', emergency: '#e04f4f'
+  };
+  var DEST_COLOR = '#5b63c9';
+  var constState = { mode: 'dest', top: 20, req: 0, data: null };
+  function loadConstellation() {
+    var k = state.range;
+    var req = ++constState.req;
+    api('constellation', { mode: constState.mode, top: constState.top, days: range().days }).then(current(k, function (d) {
+      if (req !== constState.req) { return; }
+      constState.data = d;
+      renderConstellation(d);
+    })).catch(fail('constellation'));
+  }
+  function svgEl(name, attrs) {
+    var e = document.createElementNS('http://www.w3.org/2000/svg', name);
+    Object.keys(attrs || {}).forEach(function (k) { e.setAttribute(k, attrs[k]); });
+    return e;
+  }
+  function shade(hex, f) {
+    // f > 0 lightens towards white, f < 0 darkens towards black.
+    var n = parseInt(hex.slice(1), 16), c = [n >> 16, (n >> 8) & 255, n & 255];
+    return '#' + c.map(function (v) {
+      v = f > 0 ? v + (255 - v) * f : v * (1 + f);
+      return ('0' + Math.round(v).toString(16)).slice(-2);
+    }).join('');
+  }
+  // Small force layout: springs on links, repulsion and no overlap between bubbles, optional pull to a target
+  // place (ring of destinations) or to the centre. Deterministic, computed at once (no animation).
+  function layout(nodes, links, W, H, pad, charge, gravity) {
+    var i, j, it;
+    for (it = 0; it < 320; it++) {
+      var alpha = 1 - it / 320;
+      links.forEach(function (l) {
+        var a = l.a, b = l.b, dx = b.x - a.x, dy = b.y - a.y, d = Math.sqrt(dx * dx + dy * dy) || 1;
+        var k = (d - l.len) / d * 0.08 * alpha;
+        if (!a.fixed) { a.x += dx * k; a.y += dy * k; }
+        if (!b.fixed) { b.x -= dx * k; b.y -= dy * k; }
+      });
+      for (i = 0; i < nodes.length; i++) {
+        for (j = i + 1; j < nodes.length; j++) {
+          var p = nodes[i], q = nodes[j], ex = q.x - p.x, ey = q.y - p.y, dd = Math.sqrt(ex * ex + ey * ey) || 0.01;
+          var min = p.r + q.r + pad + (p.label || q.label ? 6 : 0);
+          var push = dd < min ? (min - dd) / dd * 0.5 : (p.repel && q.repel ? charge * alpha / (dd * dd * dd) : 0);
+          if (!push) { continue; }
+          var px = ex * push, py = ey * push;
+          if (p.fixed) { q.x += px * 2; q.y += py * 2; } else if (q.fixed) { p.x -= px * 2; p.y -= py * 2; } else { p.x -= px; p.y -= py; q.x += px; q.y += py; }
+        }
+      }
+      nodes.forEach(function (n) {
+        if (n.fixed) { return; }
+        var tx = n.tx != null ? n.tx : W / 2, ty = n.ty != null ? n.ty : H / 2, g = n.tx != null ? 0.06 : gravity;
+        n.x += (tx - n.x) * g;
+        n.y += (ty - n.y) * g;
+        n.x = Math.max(n.r + 4, Math.min(W - n.r - 4, n.x));
+        n.y = Math.max(n.r + 4, Math.min(H - n.r - 4, n.y));
+      });
+    }
+  }
+  function renderConstellation(d) {
+    var box = $('constellation');
+    var W = Math.max(300, box.clientWidth || 600);
+    var H = Math.round(Math.max(360, Math.min(620, W * (W < 600 ? 1.05 : 0.62))));
+    var small = W < 600;
+    var ports = d.mode === 'ports';
+    var nodes = d.nodes || [];
+    var hint = $('const-hint'), note = $('const-note'), legend = $('const-legend'), list = $('const-list');
+    hint.textContent = t(ports ? 'const.hint_ports' : 'const.hint_dest');
+    box.innerHTML = '';
+    list.innerHTML = '';
+    legend.innerHTML = '';
+    if (!nodes.length) {
+      box.classList.add('empty');
+      box.innerHTML = '<p class="muted">' + esc(t(ports ? 'const.none_ports' : 'const.none_dest')) + '</p>';
+      note.textContent = '';
+      return;
+    }
+    box.classList.remove('empty');
+    var svg = svgEl('svg', { viewBox: '0 0 ' + W + ' ' + H, width: W, height: H, class: 'const-svg' });
+    var defs = svgEl('defs');
+    svg.appendChild(defs);
+    var grads = {};
+    function glossy(color) {
+      if (grads[color]) { return grads[color]; }
+      var id = 'cg' + Object.keys(grads).length;
+      var g = svgEl('radialGradient', { id: id, cx: '50%', cy: '50%', r: '60%', fx: '32%', fy: '28%' });
+      [[0, shade(color, 0.65)], [0.5, color], [1, shade(color, -0.35)]].forEach(function (s) {
+        g.appendChild(svgEl('stop', { offset: s[0], 'stop-color': s[1] }));
+      });
+      defs.appendChild(g);
+      grads[color] = 'url(#' + id + ')';
+      return grads[color];
+    }
+    var shadow = svgEl('filter', { id: 'cshadow', x: '-50%', y: '-50%', width: '200%', height: '200%' });
+    shadow.appendChild(svgEl('feDropShadow', { dx: 0, dy: 2, stdDeviation: 2.5, 'flood-color': '#000', 'flood-opacity': 0.28 }));
+    defs.appendChild(shadow);
+    var arrow = svgEl('marker', { id: 'carrow', viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 9, markerHeight: 9, orient: 'auto-start-reverse', markerUnits: 'userSpaceOnUse' });
+    arrow.appendChild(svgEl('path', { d: 'M0,1 L10,5 L0,9 z', fill: css('--text-3') }));
+    defs.appendChild(arrow);
+
+    var max = nodes.reduce(function (m, n) { return Math.max(m, n.n); }, 1);
+    var rMax = small ? 20 : 30, rMin = small ? 6 : 8;
+    var accent = css('--accent');
+    var simNodes = [], simLinks = [], byKey = {};
+    var cx = W / 2, cy = H / 2;
+    var total = 0;
+    nodes.forEach(function (n) { total += n.n; });
+    if (!ports) {
+      var station = { key: '_station', x: cx, y: cy, r: small ? 18 : 24, fixed: true, color: accent, label: cfg.station.name || 'AIS' };
+      simNodes.push(station);
+      var ring = Math.min(W, H) * (small ? 0.3 : 0.32);
+      // Wide screens: an ellipse uses the width of the card.
+      var sx = small ? 1 : Math.min(1.6, Math.max(1, W / H * 0.85));
+      nodes.forEach(function (n, i) {
+        var ang = -Math.PI / 2 + i * 2 * Math.PI / nodes.length;
+        var r = rMin + (rMax - rMin) * Math.sqrt(n.n / max);
+        var dn = { key: n.key, d: n, x: cx + Math.cos(ang) * ring * sx, y: cy + Math.sin(ang) * ring, tx: cx + Math.cos(ang) * ring * sx,
+          ty: cy + Math.sin(ang) * ring, r: r, color: DEST_COLOR, label: n.label, repel: true };
+        simNodes.push(dn);
+        simLinks.push({ a: station, b: dn, len: ring * (1 + (sx - 1) * Math.abs(Math.cos(ang))), n: n.n });
+        var types = n.types.slice(0, nodes.length > 10 || small ? 3 : 5);
+        var tmax = n.types[0] ? n.types[0].n : 1;
+        types.forEach(function (ty, k) {
+          var spread = (k - (types.length - 1) / 2) * (small ? 0.22 : 0.18);
+          var dist = ring + r + (small ? 22 : 34);
+          var tn = { key: n.key + '|' + ty.cat, d: ty, parent: n, x: cx + Math.cos(ang + spread) * dist * sx, y: cy + Math.sin(ang + spread) * dist,
+            tx: cx + Math.cos(ang + spread) * (dist + (sx - 1) * ring) , ty: cy + Math.sin(ang + spread) * dist, r: (small ? 3 : 4) + (small ? 6 : 9) * Math.sqrt(ty.n / tmax),
+            color: TYPE_COLORS[ty.cat] || TYPE_COLORS.other };
+          simNodes.push(tn);
+          simLinks.push({ a: dn, b: tn, len: r + tn.r + (small ? 10 : 16), n: ty.n, type: true });
+        });
+      });
+    } else {
+      var ringP = Math.min(W, H) * 0.36;
+      nodes.forEach(function (n, i) {
+        var ang = -Math.PI / 2 + i * 2 * Math.PI / nodes.length;
+        var pn = { key: n.key, d: n, x: cx + Math.cos(ang) * ringP * (i % 2 ? 0.7 : 1), y: cy + Math.sin(ang) * ringP * (i % 2 ? 0.7 : 1),
+          r: rMin + (rMax - rMin) * Math.sqrt(n.n / max), color: DEST_COLOR, label: n.label, repel: true };
+        byKey[n.key] = pn;
+        simNodes.push(pn);
+      });
+      (d.links || []).forEach(function (l) {
+        if (byKey[l.from] && byKey[l.to]) { simLinks.push({ a: byKey[l.from], b: byKey[l.to], len: small ? 90 : 150, n: l.n, dir: true }); }
+      });
+    }
+    layout(simNodes, simLinks, W, H, small ? 3 : 6, ports ? (small ? 4000 : 12000) : 900, ports ? 0.005 : 0.012);
+
+    // Links first, under the bubbles.
+    var lmax = simLinks.reduce(function (m, l) { return Math.max(m, l.n); }, 1);
+    var gl = svgEl('g', { class: 'const-links' });
+    simLinks.forEach(function (l) {
+      var a = l.a, b = l.b, w = (l.type ? 0.8 : 1.2) + (l.type ? 3 : 6) * l.n / lmax;
+      var el;
+      if (l.dir) {
+        // Curved, so that A→B and B→A stay apart; the arrow stops at the bubble's edge.
+        var dx = b.x - a.x, dy = b.y - a.y, len = Math.sqrt(dx * dx + dy * dy) || 1;
+        var mx = (a.x + b.x) / 2 - dy / len * len * 0.15, my = (a.y + b.y) / 2 + dx / len * len * 0.15;
+        var ex = b.x - mx, ey = b.y - my, el2 = Math.sqrt(ex * ex + ey * ey) || 1;
+        var tx = b.x - ex / el2 * (b.r + 2), ty = b.y - ey / el2 * (b.r + 2);
+        el = svgEl('path', { d: 'M' + a.x.toFixed(1) + ',' + a.y.toFixed(1) + ' Q' + mx.toFixed(1) + ',' + my.toFixed(1) + ' ' + tx.toFixed(1) + ',' + ty.toFixed(1),
+          fill: 'none', stroke: css('--text-3'), 'stroke-width': w.toFixed(1), 'stroke-opacity': 0.55, 'marker-end': 'url(#carrow)', class: 'const-link',
+          'data-list': 'link', 'data-from': a.key, 'data-to': b.key, 'data-title': a.d.label + ' → ' + b.d.label, tabindex: 0, role: 'button',
+          'aria-label': t('const.link_aria', { a: a.d.label, b: b.d.label, n: num(l.n) }) });
+        var tt = svgEl('title');
+        tt.textContent = t('const.link_aria', { a: a.d.label, b: b.d.label, n: num(l.n) });
+        el.appendChild(tt);
+        // Wider invisible stroke: easier to hover and tap.
+        var hit = svgEl('path', { d: el.getAttribute('d'), fill: 'none', stroke: 'transparent', 'stroke-width': 12 });
+        var g2 = svgEl('g', { class: 'const-linkhit' });
+        g2.appendChild(hit);
+        g2.appendChild(el);
+        gl.appendChild(g2);
+        return;
+      }
+      el = svgEl('line', { x1: a.x.toFixed(1), y1: a.y.toFixed(1), x2: b.x.toFixed(1), y2: b.y.toFixed(1),
+        stroke: l.type ? b.color : css('--text-3'), 'stroke-width': w.toFixed(1), 'stroke-opacity': l.type ? 0.6 : 0.35 });
+      gl.appendChild(el);
+    });
+    svg.appendChild(gl);
+
+    var gn = svgEl('g', { class: 'const-nodes' });
+    simNodes.forEach(function (n) {
+      var g = svgEl('g', { class: 'const-node' + (n.key === '_station' ? ' station' : '') });
+      var title = '';
+      if (n.key === '_station') {
+        title = n.label;
+      } else if (n.parent) {
+        title = n.parent.label + ' · ' + t('type.' + n.d.cat) + ' : ' + t('rec.vessels', { n: num(n.d.n) });
+        g.setAttribute('data-list', 'dest');
+        g.setAttribute('data-value', n.parent.key);
+        g.setAttribute('data-type', n.d.cat);
+        g.setAttribute('data-title', n.parent.label + ' · ' + t('type.' + n.d.cat));
+      } else {
+        title = n.d.label + ' : ' + t('rec.vessels', { n: num(n.d.n) }) + (total ? ' (' + Math.round(n.d.n * 100 / total) + NB + '%)' : '') +
+          (n.d.written && n.d.written.length ? ' · ' + t('const.written', { w: n.d.written.join(', ') }) : '');
+        g.setAttribute('data-list', 'dest');
+        g.setAttribute('data-value', n.d.key);
+        g.setAttribute('data-title', n.d.label);
+      }
+      if (g.hasAttribute('data-list')) {
+        g.setAttribute('tabindex', '0');
+        g.setAttribute('role', 'button');
+        g.setAttribute('aria-label', title);
+      }
+      var tt = svgEl('title');
+      tt.textContent = title;
+      g.appendChild(tt);
+      g.appendChild(svgEl('circle', { cx: n.x.toFixed(1), cy: n.y.toFixed(1), r: n.r.toFixed(1), fill: glossy(n.color), filter: 'url(#cshadow)' }));
+      // Specular highlight: the "relief" of the bubble.
+      if (n.r >= 6) {
+        g.appendChild(svgEl('ellipse', { cx: (n.x - n.r * 0.3).toFixed(1), cy: (n.y - n.r * 0.38).toFixed(1), rx: (n.r * 0.42).toFixed(1),
+          ry: (n.r * 0.24).toFixed(1), fill: '#fff', 'fill-opacity': 0.35, transform: 'rotate(-25 ' + (n.x - n.r * 0.3).toFixed(1) + ' ' + (n.y - n.r * 0.38).toFixed(1) + ')' }));
+      }
+      if (n.label) {
+        // Label outside the bubble, on the side away from the centre.
+        var right = n.key === '_station' ? null : n.x >= cx;
+        var txt = svgEl('text', {
+          x: (right === null ? n.x : n.x + (right ? 1 : -1) * (n.r + 4)).toFixed(1),
+          y: (right === null ? n.y + n.r + 14 : n.y + 4).toFixed(1),
+          'text-anchor': right === null ? 'middle' : (right ? 'start' : 'end'), class: 'const-label' + (right === null ? ' station' : '')
+        });
+        // Fit the label in the drawing (about 6.7 px per character at 12 px): long names near the edges of a phone
+        // screen were cut off.
+        var lx = Number(txt.getAttribute('x'));
+        var room = right === null ? W : (right ? W - lx : lx) - 4;
+        var maxCh = Math.max(4, Math.min(small ? 14 : 18, Math.floor(room / 6.7)));
+        txt.textContent = n.label.length > maxCh ? n.label.slice(0, maxCh - 1) + '…' : n.label;
+        txt.setAttribute('data-full', n.label);
+        g.appendChild(txt);
+      }
+      gn.appendChild(g);
+    });
+    svg.appendChild(gn);
+    // Labels above every bubble (with their halo), so a small type bubble never hides a name.
+    var glab = svgEl('g', { class: 'const-labels', 'aria-hidden': 'true' });
+    Array.prototype.forEach.call(gn.querySelectorAll('text.const-label'), function (el) { glab.appendChild(el); });
+    svg.appendChild(glab);
+    box.appendChild(svg);
+    // Second pass with the real text widths: shorten any label still running past the edge of the drawing.
+    Array.prototype.forEach.call(svg.querySelectorAll('text.const-label'), function (el) {
+      var full = el.textContent, len = full.length;
+      var fits = function () {
+        var bb = el.getBBox();
+        return bb.x >= 0 && bb.x + bb.width <= W;
+      };
+      while (len > 3 && !fits()) {
+        len--;
+        el.textContent = full.slice(0, len).replace(/[…\s]+$/, '') + '…';
+      }
+      el.setAttribute('data-short', el.textContent);
+    });
+    constZoom(box, svg, W, H);
+
+    // Legend of the vessel types shown, and the accessible list.
+    if (!ports) {
+      var seen = {};
+      simNodes.forEach(function (n) { if (n.parent) { seen[n.d.cat] = 1; } });
+      legend.innerHTML = Object.keys(seen).map(function (c) {
+        return '<li><svg width="12" height="12" aria-hidden="true"><circle cx="6" cy="6" r="5.5" fill="' + (TYPE_COLORS[c] || TYPE_COLORS.other) + '"/></svg>' + esc(t('type.' + c)) + '</li>';
+      }).join('');
+      list.innerHTML = nodes.map(function (n) {
+        return '<li class="clickable" tabindex="0" role="button" data-list="dest" data-value="' + esc(n.key) + '" data-title="' + esc(n.label) + '">' +
+          '<span class="route-name">' + esc(n.label) + (n.written && n.written.length ? ' <span class="muted small">(' + esc(n.written.join(', ')) + ')</span>' : '') + '</span><span class="val">' + esc(t('rec.vessels', { n: num(n.n) })) + ' · ' +
+          esc(n.types.slice(0, 4).map(function (ty) { return t('type.' + ty.cat) + ' ' + num(ty.n); }).join(', ')) + '</span></li>';
+      }).join('');
+      var parts = [t('const.note_dest', { n: num(total) })];
+      if (d.others) { parts.push(t('const.others', { n: num(d.others) })); }
+      if (d.unknown) { parts.push(t('const.unknown', { n: num(d.unknown) })); }
+      note.textContent = parts.join(' · ');
+    } else {
+      list.innerHTML = (d.links || []).map(function (l) {
+        var a = byKey[l.from], b = byKey[l.to];
+        if (!a || !b) { return ''; }
+        return '<li class="clickable" tabindex="0" role="button" data-list="link" data-from="' + esc(l.from) + '" data-to="' + esc(l.to) + '" data-title="' + esc(a.d.label + ' → ' + b.d.label) + '">' +
+          '<span class="route-name">' + esc(a.d.label) + '<span class="arrow">→</span>' + esc(b.d.label) + '</span><span class="val">' + esc(t('rec.vessels', { n: num(l.n) })) + '</span></li>';
+      }).join('');
+      note.textContent = d.since ? t('const.since', { d: fmtDate.format(new Date(d.since * 1000)) }) + (d.others ? ' · ' + t('const.others', { n: num(d.others) }) : '') : '';
+    }
+  }
+  function constSeg(id, attr, apply) {
+    $(id).addEventListener('click', function (e) {
+      var b = e.target.closest('button');
+      if (!b) { return; }
+      Array.prototype.forEach.call(this.querySelectorAll('button'), function (x) {
+        x.classList.toggle('on', x === b);
+        x.setAttribute('aria-pressed', String(x === b));
+      });
+      apply(b.getAttribute(attr));
+      loadConstellation();
+    });
+  }
+  constSeg('const-mode', 'data-mode', function (v) { constState.mode = v === 'ports' ? 'ports' : 'dest'; });
+  constSeg('const-top', 'data-top', function (v) { constState.top = Number(v) || 20; });
+  $('signal-sector').addEventListener('change', function () { if (last.signal) { renderSignal(last.signal); } });
+  // Zoom (1.2.0, tester's request): buttons, double click / double tap, Ctrl + wheel or trackpad pinch, two-finger pinch
+  // on a phone; drag to move once zoomed. The page still scrolls normally over the drawing when it is not zoomed.
+  function constZoom(box, svg, W, H) {
+    var v = { k: 1, x: 0, y: 0 }, MAXK = 6;
+    var labels = svg.querySelectorAll('text.const-label');
+    var bar = document.createElement('div');
+    bar.className = 'const-zoom';
+    bar.innerHTML = '<button type="button" data-z="in" aria-label="' + esc(t('const.zoom_in')) + '" title="' + esc(t('const.zoom_in')) + '">+</button>' +
+      '<button type="button" data-z="out" aria-label="' + esc(t('const.zoom_out')) + '" title="' + esc(t('const.zoom_out')) + '">−</button>' +
+      '<button type="button" data-z="reset" aria-label="' + esc(t('const.zoom_reset')) + '" title="' + esc(t('const.zoom_reset')) + '">⟲</button>';
+    box.appendChild(bar);
+    function apply() {
+      v.k = Math.min(MAXK, Math.max(1, v.k));
+      var w = W / v.k, h = H / v.k;
+      v.x = Math.min(W - w, Math.max(0, v.x));
+      v.y = Math.min(H - h, Math.max(0, v.y));
+      svg.setAttribute('viewBox', v.x.toFixed(1) + ' ' + v.y.toFixed(1) + ' ' + w.toFixed(1) + ' ' + h.toFixed(1));
+      var zoomed = v.k > 1.01;
+      svg.classList.toggle('zoomed', zoomed);
+      // Zoomed in, names are shown in full: there is room, and one can move to read them.
+      // Names keep the same size on screen at every zoom (CSSOM styles, allowed by the page's CSP).
+      Array.prototype.forEach.call(labels, function (l) {
+        l.textContent = (zoomed ? l.getAttribute('data-full') : l.getAttribute('data-short')) || l.textContent;
+        l.style.fontSize = zoomed ? (12 / v.k).toFixed(2) + 'px' : '';
+        l.style.strokeWidth = zoomed ? (3 / v.k).toFixed(2) + 'px' : '';
+      });
+      bar.querySelector('[data-z="out"]').disabled = !zoomed;
+      bar.querySelector('[data-z="reset"]').disabled = !zoomed;
+      bar.querySelector('[data-z="in"]').disabled = v.k >= MAXK - 0.01;
+    }
+    function toUser(cx, cy) {
+      var r = svg.getBoundingClientRect();
+      return { x: v.x + (cx - r.left) / r.width * (W / v.k), y: v.y + (cy - r.top) / r.height * (H / v.k) };
+    }
+    function zoomAt(f, p) {
+      var nk = Math.min(MAXK, Math.max(1, v.k * f));
+      v.x = p.x - (p.x - v.x) * v.k / nk;
+      v.y = p.y - (p.y - v.y) * v.k / nk;
+      v.k = nk;
+      apply();
+    }
+    bar.addEventListener('click', function (e) {
+      var b = e.target.closest('button');
+      if (!b) { return; }
+      var c = { x: v.x + W / v.k / 2, y: v.y + H / v.k / 2 };
+      var z = b.getAttribute('data-z');
+      if (z === 'in') { zoomAt(1.6, c); } else if (z === 'out') { zoomAt(1 / 1.6, c); } else { v = { k: 1, x: 0, y: 0 }; apply(); }
+    });
+    svg.addEventListener('wheel', function (e) {
+      if (!e.ctrlKey && !e.metaKey) { return; } // a plain wheel scrolls the page
+      e.preventDefault();
+      zoomAt(Math.exp(-e.deltaY * 0.01), toUser(e.clientX, e.clientY));
+    }, { passive: false });
+    svg.addEventListener('dblclick', function (e) {
+      if (e.target.closest('[data-list]')) { return; }
+      e.preventDefault();
+      zoomAt(e.shiftKey ? 1 / 2 : 2, toUser(e.clientX, e.clientY));
+    });
+    var ptrs = {}, start = null, moved = false;
+    svg.addEventListener('pointerdown', function (e) {
+      ptrs[e.pointerId] = { x: e.clientX, y: e.clientY };
+      var ids = Object.keys(ptrs);
+      moved = false;
+      if (ids.length === 2) {
+        var a = ptrs[ids[0]], b = ptrs[ids[1]];
+        start = { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, k: v.k };
+      } else {
+        start = { x: e.clientX, y: e.clientY, vx: v.x, vy: v.y };
+      }
+    });
+    svg.addEventListener('pointermove', function (e) {
+      if (!ptrs[e.pointerId] || !start) { return; }
+      ptrs[e.pointerId] = { x: e.clientX, y: e.clientY };
+      var ids = Object.keys(ptrs), r = svg.getBoundingClientRect();
+      if (ids.length === 2 && start.d) {
+        var a = ptrs[ids[0]], b = ptrs[ids[1]];
+        zoomAt((Math.hypot(a.x - b.x, a.y - b.y) || 1) / start.d * start.k / v.k, toUser((a.x + b.x) / 2, (a.y + b.y) / 2));
+        moved = true;
+      } else if (ids.length === 1 && v.k > 1.01 && start.vx != null) {
+        var dx = e.clientX - start.x, dy = e.clientY - start.y;
+        if (Math.abs(dx) + Math.abs(dy) > 4) { moved = true; }
+        v.x = start.vx - dx / r.width * (W / v.k);
+        v.y = start.vy - dy / r.height * (H / v.k);
+        apply();
+      }
+    });
+    function up(e) {
+      delete ptrs[e.pointerId];
+      start = null; // after a pinch, the finger left does not pan from a stale point
+    }
+    svg.addEventListener('pointerup', up);
+    svg.addEventListener('pointercancel', up);
+    svg.addEventListener('pointerleave', up);
+    // A drag or a pinch is not a click on the bubble under the finger.
+    svg.addEventListener('click', function (e) {
+      if (moved) { e.stopPropagation(); e.preventDefault(); moved = false; }
+    }, true);
+    apply();
+  }
+  // Redraw on a change of width only: on a phone, the address bar showing or hiding changes the height and must
+  // not reset the zoom.
+  var constW = 0, constLastW = 0;
+  window.addEventListener('resize', function () {
+    clearTimeout(constW);
+    constW = setTimeout(function () {
+      var w = $('constellation').clientWidth;
+      if (constState.data && w !== constLastW) { constLastW = w; renderConstellation(constState.data); }
+    }, 200);
+  });
 
   // ---------- Loading ----------
   var last = {};
@@ -736,15 +1846,41 @@
     if (r.months != null) { p.months = r.months; }
     return api('counts', p).then(current(state.range, function (d) { last.counts = d; renderCounts(d); })).catch(fail('counts'));
   }
-  function loadTop() { return api('top', { by: state.topBy, days: range().days }).then(current(state.range, function (d) { last.top = d; renderTop(d); })).catch(fail('top')); }
-  function loadRemarkable() { return api('remarkable').then(function (d) { last.remarkable = d; renderRemarkable(d); }).catch(fail('remarkable')); }
+  function loadTop() {
+    return api('top', { by: state.topBy, days: range().days, limit: state.topLimit, page: state.topPage })
+      .then(current(state.range, function (d) { last.top = d; renderTop(d); })).catch(fail('top'));
+  }
+  function loadRegulars() {
+    return api('regulars', { days: range().days, limit: state.regLimit, page: state.regPage })
+      .then(current(state.range, function (d) { renderRegulars(d); })).catch(fail('regulars'));
+  }
+  function loadRemarkable() {
+    var tag = state.remTag || '';
+    return api('remarkable', tag ? { tag: tag } : {}).then(function (d) {
+      if ((state.remTag || '') !== tag) { return; } // another filter was chosen meanwhile
+      last.remarkable = d; renderRemarkable(d);
+    }).catch(fail('remarkable'));
+  }
+  $('remarkable-counts').addEventListener('click', function (e) {
+    var b = e.target.closest('button[data-tag]');
+    if (!b) { return; }
+    state.remTag = state.remTag === b.getAttribute('data-tag') ? '' : b.getAttribute('data-tag');
+    $('remarkable-list').classList.add('is-loading');
+    loadRemarkable().then(function () { $('remarkable-list').classList.remove('is-loading'); });
+  });
   function loadPeriodWidgets() {
     var k = state.range;
     var days = range().days;
     api('routes', { days: days }).then(current(k, function (d) { last.routes = d; renderRoutes(d); })).catch(fail('routes'));
     api('fleet', { days: days }).then(current(k, function (d) { last.fleet = d; renderFleet(d); })).catch(fail('fleet'));
-    api('polar', { days: days }).then(current(k, function (d) { last.polar = d; renderPolar(d); })).catch(fail('polar'));
+    api('polar', { days: days }).then(current(k, function (d) { last.polar = d; renderPolar(d); drawDensityRange(); })).catch(fail('polar'));
+    api('density', { days: days }).then(current(k, function (d) { renderDensity(d); })).catch(fail('density'));
+    loadRegulars();
+    api('heatmap', { days: days }).then(current(k, function (d) { last.heatmap = d; renderHeatmap(d); })).catch(fail('heatmap'));
+    api('uptime', { days: days }).then(current(k, function (d) { renderUptime(d); })).catch(fail('uptime'));
     loadTop();
+    loadSignal();
+    loadConstellation();
   }
   function stamp() { $('updated').textContent = t('refresh.at', { t: fmtHour.format(new Date()) }); }
   function rerender() {
@@ -753,6 +1889,9 @@
     if (last.fleet) { renderFleet(last.fleet); }
     if (last.polar) { renderPolar(last.polar); }
     if (last.routes) { renderRoutes(last.routes); }
+    if (last.heatmap) { renderHeatmap(last.heatmap); }
+    if (last.signal) { renderSignal(last.signal); }
+    if (constState.data) { renderConstellation(constState.data); }
   }
 
   chartTheme();
@@ -760,7 +1899,13 @@
   loadCounts();
   loadRemarkable();
   loadPeriodWidgets();
+  loadRecords();
   stamp();
+  // Link from an alert (1.2.0): ?mmsi=123456789 opens that vessel's card.
+  (function () {
+    var m = /[?&]mmsi=(\d{1,9})(?:&|$)/.exec(location.search);
+    if (m) { openVessel(m[1]); }
+  })();
   // Status and key figures every minute, everything else every 5 minutes (skipped while the tab is hidden).
   var ticks = 0;
   setInterval(function () {
@@ -768,6 +1913,7 @@
     ticks++;
     loadSummary();
     if (ticks % 5 === 0) {
+      loadRecords();
       loadCounts();
       loadRemarkable();
       loadPeriodWidgets();
@@ -779,7 +1925,7 @@
   document.addEventListener('visibilitychange', function () {
     if (document.hidden) { hiddenAt = Date.now(); return; }
     if (hiddenAt && Date.now() - hiddenAt > 5 * 60000) {
-      loadSummary(); loadCounts(); loadRemarkable(); loadPeriodWidgets(); stamp();
+      loadSummary(); loadCounts(); loadRemarkable(); loadPeriodWidgets(); loadRecords(); stamp();
     }
   });
 })();
