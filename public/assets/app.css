@@ -525,3 +525,46 @@ pre.cmd {
 .tx-list { margin: 8px 0; font-size: 13px; }
 .tx-list summary { cursor: pointer; padding: 6px 0; font-weight: 550; }
 .tx-list .table td { font-size: 13px; }
+
+
+/* TOP Routes geographic area selection (local prototype) */
+.route-area-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  width: 100%;
+  margin-top: 8px;
+}
+.route-area-tools .btn {
+  padding: 5px 10px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.route-area-tools .btn.on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text);
+}
+.route-area-status {
+  flex: 1 1 260px;
+  color: var(--text-2);
+  font-size: 12px;
+}
+.route-area-result {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  width: 100%;
+}
+.route-area-result code {
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.route-area-result[hidden], .route-area-tools [hidden] { display: none; }

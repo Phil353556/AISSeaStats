@@ -430,6 +430,161 @@
       if (lls) { a.poly.setLatLngs(lls); a.poly.setStyle({ opacity: 1, fillOpacity: 0.95 }); } else { a.poly.setStyle({ opacity: 0, fillOpacity: 0 }); }
     });
   }
+
+  // ---------- TOP Routes: geographic area selection (prototype) ----------
+  function initRouteAreaSelection(map) {
+    if (map._areaSelectionInitialized) { return; }
+    map._areaSelectionInitialized = true;
+
+    var isFrench = cfg.lang === 'fr';
+    var labels = isFrench ? {
+      select: 'Sélectionner une zone', stop: 'Arrêter', help: 'Zoomez puis cliquez-glissez pour dessiner une zone (4° max. en largeur et en hauteur). Clic droit pour valider.',
+      drawing: 'Dessinez un rectangle avec le bouton gauche de la souris.', ready: 'Zone dessinée. Clic droit pour valider.',
+      validated: 'Zone validée.', empty: 'Dessinez d’abord un rectangle.',
+      copy: 'Copier les coordonnées', copied: 'Coordonnées copiées.', clear: 'Effacer'
+    } : {
+      select: 'Select area', stop: 'Stop', help: 'Zoom in, then click and drag to draw an area (max. 4° wide and 4° high). Right-click to confirm.',
+      drawing: 'Drag with the left mouse button to draw a rectangle.', ready: 'Rectangle drawn. Right-click to confirm.',
+      validated: 'Area confirmed.', empty: 'Draw a rectangle first.',
+      copy: 'Copy coordinates', copied: 'Coordinates copied.', clear: 'Clear'
+    };
+
+    var cardHead = $('routes-map').closest('.card').querySelector('.card-head');
+    var tools = document.createElement('div');
+    tools.className = 'route-area-tools';
+    tools.innerHTML =
+      '<button type="button" class="btn secondary" data-area-start>' + esc(labels.select) + '</button>' +
+      '<button type="button" class="btn secondary" data-area-clear hidden>' + esc(labels.clear) + '</button>' +
+      '<span class="route-area-status" data-area-status aria-live="polite">' + esc(labels.help) + '</span>' +
+      '<div class="route-area-result" data-area-result hidden>' +
+        '<code data-area-coords></code>' +
+        '<button type="button" class="btn secondary" data-area-copy>' + esc(labels.copy) + '</button>' +
+      '</div>';
+    cardHead.appendChild(tools);
+
+    var startButton = tools.querySelector('[data-area-start]');
+    var clearButton = tools.querySelector('[data-area-clear]');
+    var status = tools.querySelector('[data-area-status]');
+    var result = tools.querySelector('[data-area-result]');
+    var coords = tools.querySelector('[data-area-coords]');
+    var copyButton = tools.querySelector('[data-area-copy]');
+    var selection = { active: false, start: null, rectangle: null, bounds: null, text: '' };
+
+    function setStatus(message) { status.textContent = message; }
+    function stopMode() {
+      selection.active = false;
+      map.dragging.enable();
+      map.getContainer().style.cursor = '';
+      startButton.textContent = labels.select;
+      startButton.classList.remove('on');
+    }
+    function clearSelection() {
+      if (selection.rectangle) { map.removeLayer(selection.rectangle); }
+      selection.rectangle = null;
+      selection.start = null;
+      selection.bounds = null;
+      selection.text = '';
+      result.hidden = true;
+      clearButton.hidden = true;
+      setStatus(labels.help);
+    }
+    function startMode() {
+      clearSelection();
+      selection.active = true;
+      map.dragging.disable();
+      map.getContainer().style.cursor = 'crosshair';
+      startButton.textContent = labels.stop;
+      startButton.classList.add('on');
+      setStatus(labels.drawing);
+    }
+    function updateRectangle(latlng) {
+      if (!selection.start || !selection.rectangle) { return; }
+      var dLat = Math.max(-4, Math.min(4, latlng.lat - selection.start.lat));
+      var rawDLon = latlng.lng - selection.start.lng;
+      // Use the shortest longitude direction when the selection crosses the date line.
+      var dLon = ((rawDLon + 540) % 360) - 180;
+      dLon = Math.max(-4, Math.min(4, dLon));
+      var endLat = Math.max(-90, Math.min(90, selection.start.lat + dLat));
+      var endLon = selection.start.lng + dLon;
+      var south = Math.min(selection.start.lat, endLat);
+      var north = Math.max(selection.start.lat, endLat);
+      var west = Math.min(selection.start.lng, endLon);
+      var east = Math.max(selection.start.lng, endLon);
+      selection.bounds = L.latLngBounds([south, west], [north, east]);
+      selection.rectangle.setBounds(selection.bounds);
+    }
+    function onMouseDown(e) {
+      if (!selection.active || !e.originalEvent || e.originalEvent.button !== 0) { return; }
+      selection.start = e.latlng;
+      if (selection.rectangle) { map.removeLayer(selection.rectangle); }
+      selection.rectangle = L.rectangle([e.latlng, e.latlng], {
+        color: css('--accent'), weight: 2, fillColor: css('--accent'), fillOpacity: 0.15,
+        dashArray: '6 4', interactive: false
+      }).addTo(map);
+      selection.bounds = L.latLngBounds(e.latlng, e.latlng);
+      setStatus(labels.ready);
+      if (e.originalEvent.preventDefault) { e.originalEvent.preventDefault(); }
+    }
+    function onMouseMove(e) {
+      if (selection.active && selection.start) { updateRectangle(e.latlng); }
+    }
+    function onMouseUp() {
+      if (selection.active && selection.start) { setStatus(labels.ready); }
+    }
+    function onContextMenu(e) {
+      if (!selection.active) { return; }
+      if (e.originalEvent && e.originalEvent.preventDefault) { e.originalEvent.preventDefault(); }
+      if (!selection.rectangle || !selection.bounds) { setStatus(labels.empty); return; }
+      var b = selection.bounds;
+      var values = {
+        west: b.getWest(), south: b.getSouth(),
+        east: b.getEast(), north: b.getNorth()
+      };
+      selection.text = 'west=' + values.west.toFixed(6) +
+        ', south=' + values.south.toFixed(6) +
+        ', east=' + values.east.toFixed(6) +
+        ', north=' + values.north.toFixed(6);
+      selection.copyText = [
+        values.west.toFixed(6), values.south.toFixed(6),
+        values.east.toFixed(6), values.north.toFixed(6)
+      ].join(',');
+      coords.textContent = selection.text;
+      result.hidden = false;
+      clearButton.hidden = false;
+      setStatus(labels.validated);
+      stopMode();
+    }
+
+    map.on('mousedown', onMouseDown);
+    map.on('mousemove', onMouseMove);
+    map.on('mouseup', onMouseUp);
+    map.on('contextmenu', onContextMenu);
+
+    startButton.addEventListener('click', function () {
+      if (selection.active) { stopMode(); setStatus(labels.help); }
+      else { startMode(); }
+    });
+    clearButton.addEventListener('click', function () {
+      stopMode();
+      clearSelection();
+    });
+    copyButton.addEventListener('click', function () {
+      if (!selection.text) { return; }
+      var copied = function () { setStatus(labels.copied); };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(selection.copyText).then(copied).catch(function () {
+          setStatus(selection.text);
+        });
+      } else {
+        var input = document.createElement('textarea');
+        input.value = selection.copyText;
+        document.body.appendChild(input);
+        input.select();
+        try { document.execCommand('copy'); copied(); } catch (e) { setStatus(selection.text); }
+        document.body.removeChild(input);
+      }
+    });
+  }
   function renderRoutes(data) {
     var el = $('routes-map');
     var color = css('--route-1');
@@ -437,6 +592,7 @@
       state.maps.routes = baseMap(el);
       state.maps.routesLayer = L.layerGroup().addTo(state.maps.routes);
       state.maps.routes.on('zoomend', drawArrows);
+      initRouteAreaSelection(state.maps.routes);
     }
     var map = state.maps.routes;
     var layer = state.maps.routesLayer;
